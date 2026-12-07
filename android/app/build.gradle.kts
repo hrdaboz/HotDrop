@@ -11,8 +11,8 @@ android {
         applicationId = "com.hotdrop.android"
         minSdk = 29
         targetSdk = 36
-        versionCode = 1
-        versionName = "2.0.0"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 4
+        versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "2.0.3"
 
         testInstrumentationRunner = "android.test.runner.AndroidJUnitRunner"
     }

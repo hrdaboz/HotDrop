@@ -52,8 +52,10 @@ class HostTransferCoordinator(
         @Volatile var etaSeconds: Long = -1L,
         @Volatile var verified: Boolean = true,
         val createdAtMs: Long,
+        @Volatile var activeStartedMs: Long = 0L,
         @Volatile var lastSampleMs: Long = createdAtMs,
-        @Volatile var lastSampleBytes: Long = 0L
+        @Volatile var lastSampleBytes: Long = 0L,
+        val speedSamples: ArrayDeque<Pair<Long, Long>> = ArrayDeque()
     ) {
         val progressPercent: Int
             get() = when {
@@ -77,8 +79,13 @@ class HostTransferCoordinator(
     var listener: Listener? = null
 
     fun snapshotTransfers(): List<TransferState> {
-        return transfersByKey.values.sortedByDescending { it.createdAtMs }.map {
-            it.copy(files = it.files.map { f -> f.copy() })
+        return transfersByKey.values.sortedByDescending { it.createdAtMs }.map { tr ->
+            synchronized(tr) {
+                tr.copy(
+                    files = tr.files.map { f -> f.copy() },
+                    speedSamples = ArrayDeque()
+                )
+            }
         }
     }
 
@@ -171,8 +178,7 @@ class HostTransferCoordinator(
                         tr.transferredBytes = tr.files.sumOf { it.transferredBytes }
                     }
                     tr.status = "transferring"
-                    tr.lastSampleMs = clockMs()
-                    tr.lastSampleBytes = tr.transferredBytes
+                    resetSpeedWindowLocked(tr, tr.transferredBytes)
                 }
                 notifyChanged()
             }
@@ -213,8 +219,7 @@ class HostTransferCoordinator(
                         tr.transferredBytes = tr.files.sumOf { it.transferredBytes }
                     }
                     tr.status = "transferring"
-                    tr.lastSampleMs = clockMs()
-                    tr.lastSampleBytes = tr.transferredBytes
+                    resetSpeedWindowLocked(tr, tr.transferredBytes)
                 }
                 notifyChanged()
             }
@@ -276,9 +281,8 @@ class HostTransferCoordinator(
                 resumeOffsets[f.fileId] = existing
             }
             tr.transferredBytes = existingSum
-            tr.lastSampleBytes = existingSum
-            tr.lastSampleMs = clockMs()
             tr.status = "transferring"
+            resetSpeedWindowLocked(tr, existingSum)
         }
 
         val replyTransport = if (tr.transport == "relay" || isRelayPeer(peerId)) "relay" else "http"
@@ -396,8 +400,7 @@ class HostTransferCoordinator(
         synchronized(tr) {
             if (tr.status != "paused") return
             tr.status = "transferring"
-            tr.lastSampleMs = clockMs()
-            tr.lastSampleBytes = tr.transferredBytes
+            resetSpeedWindowLocked(tr, tr.transferredBytes)
             if (tr.direction == Direction.INCOMING) {
                 for (f in tr.files) {
                     val partFile = File(File(stagingDir, safeTransferId), "${sanitizeId(f.fileId)}.part")
@@ -635,18 +638,43 @@ class HostTransferCoordinator(
         }
     }
 
+    private fun resetSpeedWindowLocked(tr: TransferState, baseBytes: Long) {
+        val now = clockMs()
+        tr.activeStartedMs = now
+        tr.lastSampleMs = now
+        tr.lastSampleBytes = baseBytes
+        tr.bytesPerSec = 0L
+        tr.speedSamples.clear()
+        tr.speedSamples.addLast(now to baseBytes)
+    }
+
     private fun recomputeProgressLocked(tr: TransferState, forceAllDone: Boolean) {
         val sum = tr.files.sumOf { it.transferredBytes }
         tr.transferredBytes = if (tr.totalBytes > 0L) sum.coerceAtMost(tr.totalBytes) else sum
         val now = clockMs()
-        val dt = now - tr.lastSampleMs
-        if (dt >= 400L) {
-            val dBytes = (tr.transferredBytes - tr.lastSampleBytes).coerceAtLeast(0L)
-            val instantBps = (dBytes * 1000L) / dt
-            tr.bytesPerSec = if (tr.bytesPerSec <= 0L) instantBps else ((tr.bytesPerSec * 3L + instantBps) / 4L)
-            tr.lastSampleMs = now
-            tr.lastSampleBytes = tr.transferredBytes
+        if (tr.activeStartedMs == 0L) {
+            tr.activeStartedMs = now
+            tr.speedSamples.clear()
+            tr.speedSamples.addLast(now to 0L)
         }
+        val lastEntry = tr.speedSamples.lastOrNull()
+        if (lastEntry == null || (now - lastEntry.first) >= 80L || forceAllDone) {
+            tr.speedSamples.addLast(now to tr.transferredBytes)
+        }
+        while (tr.speedSamples.size > 2 && (now - tr.speedSamples.first().first) > 1500L) {
+            tr.speedSamples.removeFirst()
+        }
+        val oldest = tr.speedSamples.firstOrNull()
+        if (oldest != null) {
+            val dt = now - oldest.first
+            if (dt >= 150L) {
+                val dBytes = (tr.transferredBytes - oldest.second).coerceAtLeast(0L)
+                tr.bytesPerSec = (dBytes * 1000L) / dt
+            }
+        }
+        tr.lastSampleMs = now
+        tr.lastSampleBytes = tr.transferredBytes
+
         val remaining = (tr.totalBytes - tr.transferredBytes).coerceAtLeast(0L)
         tr.etaSeconds = when {
             forceAllDone || (tr.totalBytes > 0L && remaining == 0L) -> 0L

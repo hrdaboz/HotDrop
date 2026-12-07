@@ -309,6 +309,48 @@ class LocalServerIntegrationTest {
             assertTrue("Upload throughput too low: $uploadMbps MB/s", uploadMbps > 10.0)
             assertTrue("Download throughput too low: $dlMbps MB/s", dlMbps > 10.0)
 
+            // 5f. 4-Way Parallel Out-Of-Order Chunk Upload (8 MiB across 4 concurrent FileChannel pwrite workers)
+            val parallelTotal = 8 * 1024 * 1024
+            val pChunkSize = 2 * 1024 * 1024
+            val parallelData = ByteArray(parallelTotal) { (it * 43 + 11).toByte() }
+            val parallelPool = java.util.concurrent.Executors.newFixedThreadPool(4)
+            val pLatch = CountDownLatch(4)
+            val pErrors = java.util.Collections.synchronizedList(ArrayList<Throwable>())
+            // Submit chunks in reverse/out-of-order [3, 2, 1, 0] concurrently!
+            for (idx in listOf(3, 2, 1, 0)) {
+                parallelPool.execute {
+                    try {
+                        val start = idx * pChunkSize
+                        val end = start + pChunkSize
+                        val slice = parallelData.copyOfRange(start, end)
+                        val conn = URI.create("http://127.0.0.1:$port/api/upload").toURL().openConnection() as HttpURLConnection
+                        conn.requestMethod = "POST"
+                        conn.doOutput = true
+                        conn.setRequestProperty("X-HotDrop-Session", engine.sessionId)
+                        conn.setRequestProperty("X-HotDrop-Token", engine.token)
+                        conn.setRequestProperty("X-Transfer-Id", "tr_parallel4")
+                        conn.setRequestProperty("X-File-Id", "f_parallel4")
+                        conn.setRequestProperty("X-File-Name", "parallel.bin")
+                        conn.setRequestProperty("X-File-Size", parallelTotal.toString())
+                        conn.setRequestProperty("Content-Range", "bytes $start-${end - 1}/$parallelTotal")
+                        conn.setRequestProperty("X-Chunk-CRC32", crcHex(slice))
+                        conn.outputStream.use { it.write(slice) }
+                        assertEquals(200, conn.responseCode)
+                    } catch (t: Throwable) {
+                        pErrors.add(t)
+                    } finally {
+                        pLatch.countDown()
+                    }
+                }
+            }
+            assertTrue(pLatch.await(15, TimeUnit.SECONDS))
+            parallelPool.shutdownNow()
+            assertTrue("Parallel chunk errors: $pErrors", pErrors.isEmpty())
+            val parallelDest = File(File(receivedDir, "tr_parallel4"), "parallel.bin")
+            assertTrue("parallel.bin should be finalized only after all 4 out-of-order chunks finish", parallelDest.exists())
+            assertEquals(parallelTotal.toLong(), parallelDest.length())
+            assertTrue("parallel.bin bytes corrupted", parallelData.contentEquals(parallelDest.readBytes()))
+
             // 6. Real WebSocket TCP handshake + hello + role_select + explicit accept + upload + complete
             Socket("127.0.0.1", port).use { wsSock ->
                 val out = wsSock.getOutputStream()

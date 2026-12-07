@@ -24,7 +24,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Resolve release tag
+      - name: Resolve release tag & version metadata
         id: meta
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -32,7 +32,12 @@ jobs:
           else
             TAG="${GITHUB_REF_NAME}"
           fi
+          RUN_NUM="${{ github.run_number }}"
+          VERSION_CODE=$(( RUN_NUM < 4 ? 4 : RUN_NUM ))
+          VERSION_NAME="${TAG#v}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
+          echo "version_name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -70,7 +75,10 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
-          ./gradlew testDebugUnitTest assembleDebug assembleRelease -Pandroid.suppressUnsupportedCompileSdk=36
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease \
+            -Pandroid.suppressUnsupportedCompileSdk=36 \
+            -PversionCode="${{ steps.meta.outputs.version_code }}" \
+            -PversionName="${{ steps.meta.outputs.version_name }}"
 
       - name: Package release artifacts
         env:
@@ -81,8 +89,6 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           mkdir -p dist
-          cp android/app/build/outputs/apk/debug/app-debug.apk "dist/hotdrop-${TAG}-debug.apk"
-
           UNSIGNED_APK="android/app/build/outputs/apk/release/app-release-unsigned.apk"
           if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ]; then
             KEYSTORE_FILE="${{ runner.temp }}/release.jks"
@@ -100,11 +106,13 @@ jobs:
               --ks-pass "env:ANDROID_KEYSTORE_PASSWORD" \
               --ks-key-alias "$ANDROID_KEY_ALIAS" \
               --key-pass "env:$KEY_PASS_ENV" \
-              --out "dist/hotdrop-${TAG}-release.apk" \
+              --out "dist/hotdrop-${TAG}.apk" \
               "$ALIGNED_APK"
-            "$APKSIGNER" verify --print-certs "dist/hotdrop-${TAG}-release.apk"
+            "$APKSIGNER" verify --print-certs "dist/hotdrop-${TAG}.apk"
+            rm -f "$KEYSTORE_FILE" "$ALIGNED_APK"
           else
-            echo "Release signing secrets not configured; publishing unsigned release APK + debug APK."
+            echo "::warning::Release signing secrets not configured; publishing unsigned release APK + debug APK."
+            cp android/app/build/outputs/apk/debug/app-debug.apk "dist/hotdrop-${TAG}-debug.apk"
             cp "$UNSIGNED_APK" "dist/hotdrop-${TAG}-release-unsigned.apk"
           fi
 

@@ -59,8 +59,8 @@ echo "== [2/6] aapt2 link"
     --custom-package com.hotdrop.android \
     --min-sdk-version 29 \
     --target-sdk-version 36 \
-    --version-code 1 \
-    --version-name 2.0.0 \
+    --version-code "${VERSION_CODE:-4}" \
+    --version-name "${VERSION_NAME:-2.0.3}" \
     "$BUILD/res.zip"
 
 echo "== [3/6] javac (R.java + Java sources)"

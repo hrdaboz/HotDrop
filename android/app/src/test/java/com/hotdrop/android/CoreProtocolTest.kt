@@ -365,6 +365,8 @@ class CoreProtocolTest {
             assertTrue(coordinator.rejectIncomingOffer(browserBId, "tr_shared"))
             assertEquals("transfer_reject", browserB.messages.last()["type"])
 
+            // Progress & Completion (simulate 15s wait before accept -> must not drag down rolling speed!)
+            now += 15_000L
             assertTrue(coordinator.acceptIncomingOffer(browserAId, "tr_shared"))
             val accept = browserA.messages.last()
             assertEquals("transfer_accept", accept["type"])
@@ -379,9 +381,11 @@ class CoreProtocolTest {
             coordinator.resumeTransfer(browserAId, "tr_shared")
             assertEquals("transfer_resume", browserA.messages.last()["type"])
 
-            // Progress & Completion
-            now += 1000L
-            coordinator.onUploadChunkProgress("tr_shared", "f_1", 768L)
+            now += 500L
+            coordinator.onUploadChunkProgress("tr_shared", "f_1", 1024L)
+            val activeSpeed = coordinator.snapshotTransfers()
+                .first { it.transferId == "tr_shared" && it.peerId == browserAId }.bytesPerSec
+            assertTrue("Expected rolling window speed >= 900 B/s, got $activeSpeed", activeSpeed >= 900L)
             val destFile = File(received, "video.mp4").apply { writeBytes(ByteArray(1024)) }
             coordinator.onUploadFileCompleted("tr_shared", "f_1", destFile, 1024L, true, "abc")
             val complete = browserA.messages.last()

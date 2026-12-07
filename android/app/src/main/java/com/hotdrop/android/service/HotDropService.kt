@@ -29,6 +29,7 @@ import com.hotdrop.android.net.InternetSignalingClient
 import com.hotdrop.android.provider.HotDropFileProvider
 import com.hotdrop.android.server.HotDropLocalServer
 import java.io.File
+import java.io.FileInputStream
 import java.io.InputStream
 import java.security.SecureRandom
 import java.util.concurrent.CopyOnWriteArrayList
@@ -544,10 +545,7 @@ class HotDropService : Service() {
                             override val name: String = pf.name
                             override val size: Long = pf.size
                             override val mimeType: String = pf.mimeType
-                            override fun openStream(): InputStream {
-                                return contentResolver.openInputStream(pf.uri)
-                                    ?: throw IllegalStateException("Cannot open ${pf.uri}")
-                            }
+                            override fun openStream(): InputStream = openFastUriStream(pf.uri)
                         })
                     }
                     wireItems.add(
@@ -582,6 +580,30 @@ class HotDropService : Service() {
         notifyObserversAndNotification()
     }
 
+    private fun openFastUriStream(uri: Uri): InputStream {
+        val pfd = try {
+            contentResolver.openFileDescriptor(uri, "r")
+        } catch (_: Exception) {
+            null
+        }
+        if (pfd != null) {
+            return object : FileInputStream(pfd.fileDescriptor) {
+                override fun close() {
+                    try {
+                        super.close()
+                    } finally {
+                        try {
+                            pfd.close()
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+            }
+        }
+        return contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException("Cannot open $uri")
+    }
+
     private fun startRelayOutgoingPump(tr: HostTransferCoordinator.TransferState) {
         if (!activeRelayPumps.add(tr.key)) return
         relaySendExecutor.execute {
@@ -613,7 +635,7 @@ class HotDropService : Service() {
                     if (offset >= item.size) continue
                     var chunkIdx = (offset / chunkSize).toInt()
                     try {
-                        contentResolver.openInputStream(pf.uri)?.use { inp ->
+                        openFastUriStream(pf.uri).use { inp ->
                             var skipped = 0L
                             while (skipped < offset) {
                                 val s = inp.skip(offset - skipped)

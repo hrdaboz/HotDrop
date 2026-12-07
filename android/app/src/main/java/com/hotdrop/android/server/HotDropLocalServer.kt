@@ -11,12 +11,15 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.io.OutputStream
-import java.io.RandomAccessFile
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLEncoder
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.nio.charset.StandardCharsets
+import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
@@ -25,8 +28,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 
 /**
- * Embedded HTTP/1.1 (with Keep-Alive) + RFC 6455 WebSocket (Text + Binary `HD2\0`) server.
- * Streams uploads and downloads with 256-512 KiB buffers for >10 MB/s LAN throughput without RAM bloat.
+ * High-throughput embedded HTTP/1.1 (Keep-Alive + parallel FileChannel pwrite)
+ * + RFC 6455 WebSocket (Text + Binary `HD2\0`) server.
  */
 class HotDropLocalServer(
     private val engine: HotDropSessionEngine,
@@ -45,8 +48,8 @@ class HotDropLocalServer(
     companion object {
         const val DEFAULT_PORT = 5821
         const val MAX_UPLOAD_CHUNK_BYTES = 16L * 1024L * 1024L
-        private const val IO_BUFFER_SIZE = 262_144
-        private const val SOCKET_BUFFER_SIZE = 524_288
+        private const val IO_BUFFER_SIZE = 524_288        // 512 KiB disk & stream copy buffer
+        private const val SOCKET_BUFFER_SIZE = 1_048_576  // 1 MiB SO_RCVBUF/SO_SNDBUF for TCP Window Scaling
     }
 
     interface SharedFileSource {
@@ -57,9 +60,114 @@ class HotDropLocalServer(
         fun openStream(): InputStream
     }
 
+    /**
+     * Thread-safe tracker for parallel out-of-order HTTP chunk uploads using lock-free FileChannel pwrite.
+     */
+    private class UploadTracker(val partFile: File) {
+        var channel: FileChannel? = null
+        var activeWriters: Int = 0
+        var completed: Boolean = false
+        private val ranges = ArrayList<LongRange>()
+
+        @Synchronized
+        fun acquireChannel(): FileChannel {
+            activeWriters++
+            val existing = channel
+            if (existing != null && existing.isOpen) return existing
+            partFile.parentFile?.mkdirs()
+            val ch = FileChannel.open(
+                partFile.toPath(),
+                StandardOpenOption.CREATE,
+                StandardOpenOption.READ,
+                StandardOpenOption.WRITE
+            )
+            channel = ch
+            return ch
+        }
+
+        @Synchronized
+        fun recordChunkAndRelease(
+            startOffset: Long,
+            written: Long,
+            totalSize: Long,
+            succeeded: Boolean
+        ): Triple<Long, Long, Boolean> {
+            activeWriters = maxOf(0, activeWriters - 1)
+            if (succeeded && written > 0L) {
+                addRangeLocked(startOffset, startOffset + written - 1L)
+            }
+            val totalCovered = totalCoveredLocked()
+            val contiguous = contiguousOffsetLocked()
+            val readyToFinalize = succeeded &&
+                !completed &&
+                activeWriters == 0 &&
+                totalSize >= 0L &&
+                (totalSize == 0L || isFullyCoveredLocked(totalSize))
+            if (readyToFinalize) {
+                completed = true
+                closeChannelLocked()
+            }
+            return Triple(totalCovered, contiguous, readyToFinalize)
+        }
+
+        @Synchronized
+        fun contiguousOffset(): Long = contiguousOffsetLocked()
+
+        @Synchronized
+        fun closeChannel() = closeChannelLocked()
+
+        private fun closeChannelLocked() {
+            try {
+                channel?.close()
+            } catch (_: Exception) {
+            }
+            channel = null
+        }
+
+        private fun addRangeLocked(start: Long, end: Long) {
+            ranges.add(start..end)
+            ranges.sortBy { it.first }
+            val merged = ArrayList<LongRange>(ranges.size)
+            for (r in ranges) {
+                if (merged.isEmpty()) {
+                    merged.add(r)
+                } else {
+                    val last = merged[merged.lastIndex]
+                    if (r.first <= last.last + 1L) {
+                        merged[merged.lastIndex] = last.first..maxOf(last.last, r.last)
+                    } else {
+                        merged.add(r)
+                    }
+                }
+            }
+            ranges.clear()
+            ranges.addAll(merged)
+        }
+
+        private fun totalCoveredLocked(): Long {
+            var sum = 0L
+            for (r in ranges) {
+                sum += (r.last - r.first) + 1L
+            }
+            return sum
+        }
+
+        private fun contiguousOffsetLocked(): Long {
+            val first = ranges.firstOrNull() ?: return 0L
+            return if (first.first == 0L) first.last + 1L else 0L
+        }
+
+        private fun isFullyCoveredLocked(totalSize: Long): Boolean {
+            if (totalSize == 0L) return true
+            val first = ranges.firstOrNull() ?: return false
+            return first.first == 0L && first.last >= totalSize - 1L
+        }
+    }
+
     private val running = AtomicBoolean(false)
     private val startedAtMs = System.currentTimeMillis()
     private val sharedFiles = ConcurrentHashMap<String, SharedFileSource>()
+    private val uploadTrackers = ConcurrentHashMap<String, UploadTracker>()
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private var workers: ExecutorService? = null
@@ -76,14 +184,15 @@ class HotDropLocalServer(
         val ss = try {
             ServerSocket().apply {
                 reuseAddress = true
+                // Must set SO_RCVBUF BEFORE bind() so Linux/Android negotiates full TCP Window Scaling
                 receiveBufferSize = SOCKET_BUFFER_SIZE
-                bind(java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), preferredPort), 64)
+                bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), preferredPort), 64)
             }
         } catch (_: Exception) {
             ServerSocket().apply {
                 reuseAddress = true
                 receiveBufferSize = SOCKET_BUFFER_SIZE
-                bind(java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 64)
+                bind(InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 64)
             }
         }
         serverSocket = ss
@@ -114,6 +223,10 @@ class HotDropLocalServer(
         } catch (_: Exception) {
         }
         serverSocket = null
+        for (t in uploadTrackers.values) {
+            t.closeChannel()
+        }
+        uploadTrackers.clear()
         workers?.shutdownNow()
         workers = null
         acceptThread = null
@@ -174,7 +287,6 @@ class HotDropLocalServer(
                     }
                 }
             } catch (_: Exception) {
-                // Client disconnected or timed out; socket closes cleanly in use{}
             }
         }
     }
@@ -292,9 +404,6 @@ class HotDropLocalServer(
         }
     }
 
-    /**
-     * Handles a single HTTP request. Returns `true` if the TCP connection can safely remain open for Keep-Alive.
-     */
     private fun handleHttp(
         socket: Socket,
         req: HttpProtocolUtils.HttpRequestHead,
@@ -369,8 +478,13 @@ class HotDropLocalServer(
                     sendJsonResponse(output, "400 Bad Request", """{"ok":false,"error":"Missing transferId/fileId"}""", keepAlive)
                     return keepAlive
                 }
-                val partFile = resolvePartFile(segments[0], segments[1])
-                val received = if (partFile.exists()) partFile.length() else 0L
+                val tid = sanitizeId(segments[0])
+                val fid = sanitizeId(segments[1])
+                val activeTracker = uploadTrackers["$tid:$fid"]
+                val received = activeTracker?.contiguousOffset() ?: run {
+                    val partFile = resolvePartFile(tid, fid)
+                    if (partFile.exists()) partFile.length() else 0L
+                }
                 writeStatusAndHeaders(
                     output,
                     "200 OK",
@@ -460,15 +574,18 @@ class HotDropLocalServer(
         val expectedSha256 = req.header("x-file-sha256")?.trim()?.lowercase()
 
         val partFile = resolvePartFile(transferId, fileId)
-        partFile.parentFile?.mkdirs()
+        val trackerKey = "$transferId:$fileId"
+        val tracker = uploadTrackers.computeIfAbsent(trackerKey) { UploadTracker(partFile) }
+        val channel = tracker.acquireChannel()
 
         val crc32 = CRC32()
         val buf = ByteArray(IO_BUFFER_SIZE)
         var remaining = contentLength
         var written = 0L
+        var writePos = startOffset
+        var chunkOk = false
 
-        RandomAccessFile(partFile, "rw").use { raf ->
-            raf.seek(startOffset)
+        try {
             while (remaining > 0L) {
                 val target = minOf(buf.size.toLong(), remaining).toInt()
                 var filled = 0
@@ -478,80 +595,103 @@ class HotDropLocalServer(
                     filled += n
                 }
                 if (filled == 0) break
-                raf.write(buf, 0, filled)
-                crc32.update(buf, 0, filled)
+
+                val bb = ByteBuffer.wrap(buf, 0, filled)
+                while (bb.hasRemaining()) {
+                    val w = channel.write(bb, writePos)
+                    writePos += w
+                }
+                if (!expectedCrcHex.isNullOrEmpty()) {
+                    crc32.update(buf, 0, filled)
+                }
                 remaining -= filled
                 written += filled
             }
-        }
 
-        if (remaining > 0L) {
-            sendJsonResponse(output, "400 Bad Request", """{"ok":false,"error":"Incomplete upload body"}""", keepAlive = false)
-            return false
-        }
-
-        if (!expectedCrcHex.isNullOrEmpty()) {
-            val actualCrcHex = crc32.value.toString(16).padStart(8, '0').lowercase()
-            if (actualCrcHex != expectedCrcHex) {
-                sendJsonResponse(
-                    output,
-                    "400 Bad Request",
-                    JsonMini.stringify(
-                        linkedMapOf(
-                            "ok" to false,
-                            "error" to "CRC32 mismatch",
-                            "expected" to expectedCrcHex,
-                            "actual" to actualCrcHex
-                        )
-                    ),
-                    keepAlive
-                )
-                return keepAlive
+            if (remaining > 0L) {
+                tracker.recordChunkAndRelease(startOffset, written, totalSize, succeeded = false)
+                sendJsonResponse(output, "400 Bad Request", """{"ok":false,"error":"Incomplete upload body"}""", keepAlive = false)
+                return false
             }
-        }
 
-        val receivedBytes = maxOf(partFile.length(), startOffset + written)
-        onUploadChunkProgress?.invoke(transferId, fileId, receivedBytes)
-        var verified = true
-        var computedSha: String? = null
-        if (totalSize in 0L..receivedBytes) {
-            if (!expectedSha256.isNullOrEmpty()) {
-                computedSha = computeFileSha256(partFile)
-                verified = computedSha.equals(expectedSha256, ignoreCase = true)
-            }
-            var savedDest: File? = null
-            if (verified) {
-                val destDir = File(receivedDir, sanitizeId(transferId))
-                destDir.mkdirs()
-                val destFile = resolveFinalFile(destDir, fileName)
-                if (destFile.exists()) destFile.delete()
-                if (partFile.renameTo(destFile)) {
-                    savedDest = destFile
-                } else {
-                    partFile.copyTo(destFile, overwrite = true)
-                    partFile.delete()
-                    savedDest = destFile
+            if (!expectedCrcHex.isNullOrEmpty()) {
+                val actualCrcHex = crc32.value.toString(16).padStart(8, '0').lowercase()
+                if (actualCrcHex != expectedCrcHex) {
+                    tracker.recordChunkAndRelease(startOffset, written, totalSize, succeeded = false)
+                    sendJsonResponse(
+                        output,
+                        "400 Bad Request",
+                        JsonMini.stringify(
+                            linkedMapOf(
+                                "ok" to false,
+                                "error" to "CRC32 mismatch",
+                                "expected" to expectedCrcHex,
+                                "actual" to actualCrcHex
+                            )
+                        ),
+                        keepAlive
+                    )
+                    return keepAlive
                 }
             }
-            onUploadFileCompleted?.invoke(transferId, fileId, savedDest, receivedBytes, verified, computedSha)
-        }
 
-        sendJsonResponse(
-            output,
-            "200 OK",
-            JsonMini.stringify(
-                linkedMapOf(
-                    "ok" to verified,
-                    "transferId" to transferId,
-                    "fileId" to fileId,
-                    "receivedBytes" to receivedBytes,
-                    "nextOffset" to receivedBytes,
-                    "verified" to verified
-                )
-            ),
-            keepAlive
-        )
-        return keepAlive
+            chunkOk = true
+            val (totalCovered, contiguousOffset, shouldFinalize) =
+                tracker.recordChunkAndRelease(startOffset, written, totalSize, succeeded = true)
+            val effectiveProgress = if (totalSize >= 0L) totalCovered else maxOf(partFile.length(), startOffset + written)
+            onUploadChunkProgress?.invoke(transferId, fileId, effectiveProgress)
+
+            var verified = true
+            var computedSha: String? = null
+            if (shouldFinalize) {
+                uploadTrackers.remove(trackerKey, tracker)
+                if (!expectedSha256.isNullOrEmpty()) {
+                    computedSha = computeFileSha256(partFile)
+                    verified = computedSha.equals(expectedSha256, ignoreCase = true)
+                }
+                var savedDest: File? = null
+                if (verified) {
+                    val destDir = File(receivedDir, sanitizeId(transferId))
+                    destDir.mkdirs()
+                    val destFile = resolveFinalFile(destDir, fileName)
+                    if (destFile.exists()) destFile.delete()
+                    if (partFile.renameTo(destFile)) {
+                        savedDest = destFile
+                    } else {
+                        partFile.copyTo(destFile, overwrite = true)
+                        partFile.delete()
+                        savedDest = destFile
+                    }
+                }
+                onUploadFileCompleted?.invoke(transferId, fileId, savedDest, totalSize, verified, computedSha)
+            } else if (totalSize < 0L) {
+                // Unknown total size single-shot fallback
+                onUploadFileCompleted?.invoke(transferId, fileId, null, effectiveProgress, true, null)
+            }
+
+            val nextOff = if (totalSize >= 0L) contiguousOffset else effectiveProgress
+            sendJsonResponse(
+                output,
+                "200 OK",
+                JsonMini.stringify(
+                    linkedMapOf(
+                        "ok" to verified,
+                        "transferId" to transferId,
+                        "fileId" to fileId,
+                        "receivedBytes" to effectiveProgress,
+                        "nextOffset" to nextOff,
+                        "verified" to verified
+                    )
+                ),
+                keepAlive
+            )
+            return keepAlive
+        } catch (e: Exception) {
+            if (!chunkOk) {
+                tracker.recordChunkAndRelease(startOffset, written, totalSize, succeeded = false)
+            }
+            throw e
+        }
     }
 
     private fun handleDownloadGet(

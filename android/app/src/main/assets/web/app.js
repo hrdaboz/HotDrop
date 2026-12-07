@@ -13,8 +13,10 @@
 
   const CHUNK_SIZE = 64 * 1024; // 64 KiB baseline WebRTC
   const WEBRTC_CHUNK_DEFAULT = 256 * 1024; // 256 KiB baseline (clamped to sctp.maxMessageSize)
-  const HTTP_MIN_CHUNK = 1024 * 1024; // 1 MiB start for fast HTTP LAN
-  const HTTP_MAX_CHUNK = 8 * 1024 * 1024; // 8 MiB ramp ceiling for HTTP LAN
+  const HTTP_MIN_CHUNK = 2 * 1024 * 1024; // 2 MiB start for parallel HTTP LAN
+  const HTTP_MAX_CHUNK = 4 * 1024 * 1024; // 4 MiB adaptive ceiling for parallel HTTP LAN
+  const HTTP_PARALLEL_WORKERS = 4; // 4 concurrent HTTP chunk uploads
+  const SPEED_WINDOW_MS = 1500; // 1.5s sliding-window throughput meter
   const RELAY_BINARY_CHUNK = 256 * 1024; // 256 KiB binary HD2\0 WS relay chunk
   const RELAY_JSON_MAX_CHUNK = 192 * 1024; // 192 KiB legacy JSON relay cap
   const HD2_MAGIC = [0x48, 0x44, 0x32, 0x00]; // "HD2\0"
@@ -213,6 +215,31 @@
     if (method === 'hotspot') return t('modeHotspot');
     if (method === 'wifi-lan' || method === 'wifi-direct' || transport === 'http' || state.mode === 'lan') return t('modeLan');
     return t('modeInternet');
+  }
+
+  function transportBadgeLabel(tr) {
+    if (!tr) return '';
+    if (tr.transport === 'http') return t('transportHttp4x');
+    if (tr.transport === 'relay') {
+      if (tr.relayMode === 'json') return t('transportWsJson');
+      if (tr.relayMode === 'binary') return t('transportWsBinary');
+      const peer = state.peers.get(tr.peerId);
+      const peerCaps = (peer && peer.capabilities) || {};
+      return peerCaps.binaryRelay === false ? t('transportWsJson') : t('transportWsBinary');
+    }
+    return t('transportWebrtcDirect');
+  }
+
+  function resetTransferSpeedMeter(tr) {
+    if (!tr) return;
+    tr.startedAt = 0;
+    tr.lastSampleAt = 0;
+    tr.lastSampleBytes = tr.transferredBytes || 0;
+    tr._flowAnchorAt = 0;
+    tr._flowAnchorBytes = tr.transferredBytes || 0;
+    tr.speedSamples = [];
+    tr.speedBps = 0;
+    tr.etaSec = -1;
   }
 
   function isPreviewableMime(mime, name) {
@@ -621,6 +648,7 @@
         if (tr) {
           tr.paused = true;
           tr.status = 'paused';
+          if (tr._httpAbort) { try { tr._httpAbort.abort(); } catch (_) {} tr._httpAbort = null; }
           renderTransferCard(tr);
           if (tr.direction === 'incoming') updateReceiveHero();
         }
@@ -632,6 +660,7 @@
         if (tr) {
           tr.paused = false;
           tr.status = 'transferring';
+          resetTransferSpeedMeter(tr);
           renderTransferCard(tr);
           if (tr.direction === 'incoming') updateReceiveHero();
           if (tr.direction === 'outgoing') {
@@ -650,6 +679,7 @@
         if (tr) {
           tr.cancelled = true;
           tr.status = 'cancelled';
+          if (tr._httpAbort) { try { tr._httpAbort.abort(); } catch (_) {} tr._httpAbort = null; }
           if (tr.opfsWriters) {
             tr.opfsWriters.forEach(entry => {
               if (entry.writable) { try { entry.writable.abort(); } catch (_) {} entry.writable = null; }
@@ -729,7 +759,7 @@
 
   function attachDataChannel(entry, dc, peerId) {
     dc.binaryType = 'arraybuffer';
-    dc.bufferedAmountLowThreshold = 524288; // 512 KiB
+    dc.bufferedAmountLowThreshold = 1048576; // 1 MiB
     entry.dc = dc;
     dc.onmessage = ev => {
       if (ev.data instanceof ArrayBuffer) {
@@ -871,11 +901,15 @@
         startedAt: 0,
         lastSampleAt: 0,
         lastSampleBytes: 0,
+        _flowAnchorAt: 0,
+        _flowAnchorBytes: 0,
+        speedSamples: [],
         speedBps: 0,
         etaSec: -1,
         currentChunkSize: initialChunk,
         thumbUrls,
         sentOffsets: new Map(),
+        uploadedRanges: new Map(),
         relayAckedOffsets: new Map(),
         completedFiles: new Set(),
         chunksByFile: new Map()
@@ -916,6 +950,9 @@
       startedAt: 0,
       lastSampleAt: 0,
       lastSampleBytes: 0,
+      _flowAnchorAt: 0,
+      _flowAnchorBytes: 0,
+      speedSamples: [],
       speedBps: 0,
       etaSec: -1,
       currentChunkSize: files[0]?.chunkSize || CHUNK_SIZE,
@@ -954,9 +991,7 @@
 
   function acceptIncomingTransfer(tr) {
     tr.status = 'transferring';
-    tr.startedAt = Date.now();
-    tr.lastSampleAt = tr.startedAt;
-    tr.lastSampleBytes = 0;
+    resetTransferSpeedMeter(tr);
     renderTransferCard(tr);
     updateReceiveHero();
 
@@ -1031,33 +1066,53 @@
     if (!tr || tr.cancelled) return;
     tr.status = 'transferring';
     tr.transport = msg.transport || tr.transport;
-    if (!tr.startedAt) {
-      tr.startedAt = Date.now();
-      tr.lastSampleAt = tr.startedAt;
-      tr.lastSampleBytes = tr.transferredBytes || 0;
-    }
+    resetTransferSpeedMeter(tr);
     renderTransferCard(tr);
     await pumpOutgoingTransfer(tr, msg.resumeOffsets || {});
   }
 
   function updateTransferTelemetry(tr, forceDom) {
     const now = Date.now();
-    if (!tr.startedAt) {
-      tr.startedAt = now;
-      tr.lastSampleAt = now;
-      tr.lastSampleBytes = tr.transferredBytes;
-      tr.lastDomUpdateAt = 0;
-    }
-    const elapsedMs = now - (tr.lastSampleAt || tr.startedAt);
-    if (elapsedMs >= 200 || tr.transferredBytes >= tr.totalBytes) {
-      const totalElapsed = Math.max(0.05, (now - tr.startedAt) / 1000);
-      const avgSpeed = tr.transferredBytes / totalElapsed;
-      const winSpeed = elapsedMs > 0 ? ((tr.transferredBytes - (tr.lastSampleBytes || 0)) / (elapsedMs / 1000)) : avgSpeed;
-      tr.speedBps = tr.speedBps > 0 ? (tr.speedBps * 0.6 + winSpeed * 0.4) : avgSpeed;
-      const remaining = Math.max(0, tr.totalBytes - tr.transferredBytes);
+    const currentBytes = tr.transferredBytes || 0;
+    const anchorBytes = tr._flowAnchorBytes || 0;
+
+    if (currentBytes <= anchorBytes) {
+      tr.startedAt = 0;
+      tr.speedBps = 0;
+      tr.etaSec = -1;
+    } else {
+      if (!tr.startedAt) {
+        const candidateAnchor = tr._flowAnchorAt && (now - tr._flowAnchorAt) < 15000
+          ? tr._flowAnchorAt
+          : (now - 50);
+        tr.startedAt = Math.min(candidateAnchor, now - 50);
+        tr.speedSamples = [{ t: tr.startedAt, bytes: anchorBytes }];
+        tr.lastDomUpdateAt = 0;
+      }
+      if (!Array.isArray(tr.speedSamples) || tr.speedSamples.length === 0) {
+        tr.speedSamples = [{ t: tr.startedAt, bytes: anchorBytes }];
+      }
+      const samples = tr.speedSamples;
+      const last = samples[samples.length - 1];
+      if (last && now - last.t < 40) {
+        last.t = now;
+        last.bytes = currentBytes;
+      } else {
+        samples.push({ t: now, bytes: currentBytes });
+      }
+      while (samples.length > 2 && (now - samples[1].t) >= SPEED_WINDOW_MS) {
+        samples.shift();
+      }
+      const winStart = samples[0];
+      const winElapsedSec = Math.max(0.05, (now - winStart.t) / 1000);
+      const winBytes = Math.max(0, currentBytes - winStart.bytes);
+      tr.speedBps = winBytes > 0
+        ? (winBytes / winElapsedSec)
+        : ((currentBytes - anchorBytes) / Math.max(0.05, (now - tr.startedAt) / 1000));
+      const remaining = Math.max(0, tr.totalBytes - currentBytes);
       tr.etaSec = tr.speedBps > 0 ? (remaining / tr.speedBps) : -1;
       tr.lastSampleAt = now;
-      tr.lastSampleBytes = tr.transferredBytes;
+      tr.lastSampleBytes = currentBytes;
     }
 
     const isDone = tr.totalBytes > 0 && tr.transferredBytes >= tr.totalBytes;
@@ -1177,65 +1232,189 @@
     return null;
   }
 
+  function mergeRanges(ranges) {
+    if (!ranges || ranges.length === 0) return [];
+    const sorted = ranges.slice().sort((a, b) => a[0] - b[0]);
+    const merged = [[sorted[0][0], sorted[0][1]]];
+    for (let i = 1; i < sorted.length; i++) {
+      const prev = merged[merged.length - 1];
+      const cur = sorted[i];
+      if (cur[0] <= prev[1]) {
+        if (cur[1] > prev[1]) prev[1] = cur[1];
+      } else {
+        merged.push([cur[0], cur[1]]);
+      }
+    }
+    return merged;
+  }
+
+  function recordUploadedRange(tr, fileId, start, end) {
+    if (!tr.uploadedRanges) tr.uploadedRanges = new Map();
+    const list = tr.uploadedRanges.get(fileId) || [];
+    if (end > start) list.push([start, end]);
+    const merged = mergeRanges(list);
+    tr.uploadedRanges.set(fileId, merged);
+    let total = 0;
+    for (const r of merged) total += (r[1] - r[0]);
+    if (tr.sentOffsets) tr.sentOffsets.set(fileId, total);
+    recomputeOutgoingBytes(tr);
+    return total;
+  }
+
+  function buildRemainingRanges(totalSize, coveredRanges) {
+    const merged = mergeRanges(coveredRanges || []);
+    const gaps = [];
+    let cursor = 0;
+    for (const [s, e] of merged) {
+      if (s > cursor) gaps.push([cursor, Math.min(totalSize, s)]);
+      if (e > cursor) cursor = Math.min(totalSize, e);
+    }
+    if (cursor < totalSize) gaps.push([cursor, totalSize]);
+    return gaps;
+  }
+
   async function uploadFileHttp(tr, fMeta, file, startOffset) {
-    let offset = startOffset;
     let chunkSize = Math.min(HTTP_MAX_CHUNK, Math.max(HTTP_MIN_CHUNK, tr.currentChunkSize || HTTP_MIN_CHUNK));
-    let retries = 0;
+    if (startOffset > 0) {
+      recordUploadedRange(tr, fMeta.fileId, 0, Math.min(file.size, startOffset));
+    }
 
-    while (offset < file.size || (file.size === 0 && offset === 0)) {
+    const baseHeaders = {
+      'X-HotDrop-Session': state.sessionId,
+      'X-HotDrop-Token': state.token || '',
+      'X-Transfer-Id': tr.transferId,
+      'X-File-Id': fMeta.fileId,
+      'X-File-Name': encodeURIComponent(file.name),
+      'X-File-Size': String(file.size),
+      'Content-Type': 'application/octet-stream'
+    };
+
+    if (file.size === 0) {
       if (tr.cancelled || tr.paused) return;
-      const t0 = performance.now();
-      const end = Math.min(file.size, offset + chunkSize);
-      const slice = file.slice(offset, end);
-      const chunkLen = slice.size;
-
-      const headers = {
-        'X-HotDrop-Session': state.sessionId,
-        'X-HotDrop-Token': state.token || '',
-        'X-Transfer-Id': tr.transferId,
-        'X-File-Id': fMeta.fileId,
-        'X-File-Name': encodeURIComponent(file.name),
-        'X-File-Size': String(file.size),
-        'X-Chunk-Offset': String(offset),
-        'Content-Type': 'application/octet-stream'
-      };
-      if (file.size > 0) {
-        headers['Content-Range'] = `bytes ${offset}-${end - 1}/${file.size}`;
+      if (!tr._flowAnchorAt) {
+        tr._flowAnchorAt = Date.now();
+        tr._flowAnchorBytes = tr.transferredBytes || 0;
       }
-      let res = null;
-      try {
-        // Stream Blob slice natively without reading into JS ArrayBuffer heap
-        res = await fetch(`${HTTP_BASE}/api/upload`, { method: 'POST', headers, body: slice });
-      } catch (_) {
-        res = null;
-      }
+      const res = await fetch(`${HTTP_BASE}/api/upload`, {
+        method: 'POST',
+        headers: Object.assign({}, baseHeaders, { 'X-Chunk-Offset': '0' }),
+        body: file.slice(0, 0)
+      }).catch(() => null);
       if (!res || !res.ok) {
-        if (tr.cancelled || tr.paused) return;
-        const canRetry = (!res || res.status >= 500) && retries < 2;
-        if (canRetry) {
-          retries++;
-          await new Promise(r => setTimeout(r, 300 * retries));
-          const serverOffset = await queryHttpUploadedOffset(tr.transferId, fMeta.fileId);
-          if (serverOffset !== null && serverOffset >= offset && serverOffset <= file.size) {
-            offset = serverOffset;
-            if (tr.sentOffsets) tr.sentOffsets.set(fMeta.fileId, offset);
-            recomputeOutgoingBytes(tr);
-            if (file.size > 0 && offset >= file.size) break;
-          }
-          continue;
+        if (!tr.cancelled && !tr.paused) {
+          tr.status = 'error';
+          renderTransferCard(tr);
         }
-        tr.status = 'error';
-        renderTransferCard(tr);
         return;
       }
-      retries = 0;
-      const dt = performance.now() - t0;
-      chunkSize = adaptChunkSize(chunkSize, chunkLen, dt, HTTP_MIN_CHUNK, HTTP_MAX_CHUNK);
-      tr.currentChunkSize = chunkSize;
-      offset = end;
-      if (tr.sentOffsets) tr.sentOffsets.set(fMeta.fileId, offset);
-      recomputeOutgoingBytes(tr);
-      if (file.size === 0) break;
+      if (tr.sentOffsets) tr.sentOffsets.set(fMeta.fileId, 0);
+      if (tr.completedFiles) tr.completedFiles.add(fMeta.fileId);
+      return;
+    }
+
+    const covered = (tr.uploadedRanges && tr.uploadedRanges.get(fMeta.fileId)) || [];
+    const gaps = buildRemainingRanges(file.size, covered);
+    if (gaps.length === 0) {
+      if (tr.completedFiles) tr.completedFiles.add(fMeta.fileId);
+      return;
+    }
+
+    let gapIdx = 0;
+    let gapCursor = gaps[0][0];
+    let abortedError = false;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    tr._httpAbort = ctrl;
+
+    function takeNextSlice() {
+      while (gapIdx < gaps.length) {
+        const [, gapEnd] = gaps[gapIdx];
+        if (gapCursor < gapEnd) {
+          const offset = gapCursor;
+          const end = Math.min(gapEnd, offset + chunkSize);
+          gapCursor = end;
+          if (gapCursor >= gapEnd) {
+            gapIdx++;
+            gapCursor = gapIdx < gaps.length ? gaps[gapIdx][0] : file.size;
+          }
+          return [offset, end];
+        }
+        gapIdx++;
+        gapCursor = gapIdx < gaps.length ? gaps[gapIdx][0] : file.size;
+      }
+      return null;
+    }
+
+    async function sendChunkWithRetry(offset, end) {
+      const slice = file.slice(offset, end);
+      const chunkLen = slice.size;
+      const headers = Object.assign({}, baseHeaders, {
+        'X-Chunk-Offset': String(offset),
+        'Content-Range': `bytes ${offset}-${end - 1}/${file.size}`
+      });
+
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (tr.cancelled || tr.paused || abortedError) return false;
+        const t0 = performance.now();
+        let res = null;
+        try {
+          // Stream Blob slice natively without reading into JS ArrayBuffer heap
+          res = await fetch(`${HTTP_BASE}/api/upload`, {
+            method: 'POST',
+            headers,
+            body: slice,
+            signal: ctrl ? ctrl.signal : undefined
+          });
+        } catch (_) {
+          res = null;
+        }
+        if (tr.cancelled || tr.paused) return false;
+        if (res && res.ok) {
+          const dt = performance.now() - t0;
+          chunkSize = adaptChunkSize(chunkSize, chunkLen, dt, HTTP_MIN_CHUNK, HTTP_MAX_CHUNK);
+          tr.currentChunkSize = chunkSize;
+          recordUploadedRange(tr, fMeta.fileId, offset, end);
+          return true;
+        }
+        const canRetry = !res || res.status >= 500;
+        if (!canRetry || attempt >= 2) break;
+        await new Promise(r => setTimeout(r, 250 * (attempt + 1)));
+      }
+      return false;
+    }
+
+    if (!tr._flowAnchorAt) {
+      tr._flowAnchorAt = Date.now();
+      tr._flowAnchorBytes = tr.transferredBytes || 0;
+    }
+
+    const totalRemainingBytes = gaps.reduce((acc, [s, e]) => acc + (e - s), 0);
+    const workerCount = Math.max(1, Math.min(HTTP_PARALLEL_WORKERS, Math.ceil(totalRemainingBytes / HTTP_MIN_CHUNK)));
+    const workers = [];
+    for (let w = 0; w < workerCount; w++) {
+      workers.push((async () => {
+        while (!tr.cancelled && !tr.paused && !abortedError) {
+          const next = takeNextSlice();
+          if (!next) return;
+          const ok = await sendChunkWithRetry(next[0], next[1]);
+          if (!ok) {
+            if (!tr.cancelled && !tr.paused) {
+              abortedError = true;
+              if (ctrl) { try { ctrl.abort(); } catch (_) {} }
+            }
+            return;
+          }
+        }
+      })());
+    }
+
+    await Promise.all(workers);
+    if (tr._httpAbort === ctrl) tr._httpAbort = null;
+
+    if (tr.cancelled || tr.paused) return;
+    if (abortedError) {
+      tr.status = 'error';
+      renderTransferCard(tr);
+      return;
     }
     if (tr.completedFiles) tr.completedFiles.add(fMeta.fileId);
   }
@@ -1250,7 +1429,12 @@
     const maxWebRtcChunk = Math.max(16384, Math.min(250 * 1024, sctpMax - 1024));
     let chunkSize = Math.min(maxWebRtcChunk, Math.max(CHUNK_SIZE, tr.currentChunkSize || WEBRTC_CHUNK_DEFAULT));
     const enc = new TextEncoder();
-    const highWater = 2 * 1024 * 1024; // 2 MiB
+    const highWater = 4 * 1024 * 1024; // 4 MiB
+
+    if (!tr._flowAnchorAt) {
+      tr._flowAnchorAt = Date.now();
+      tr._flowAnchorBytes = tr.transferredBytes || 0;
+    }
 
     while (offset < file.size || (file.size === 0 && offset === 0)) {
       if (tr.cancelled || tr.paused) return;
@@ -1302,8 +1486,13 @@
     let chunkIndex = Math.floor(startOffset / maxChunk);
     let chunkSize = maxChunk;
     const enc = new TextEncoder();
-    const maxWsBuffered = 2 * 1024 * 1024; // 2 MiB
-    const maxInflightBytes = 4 * 1024 * 1024; // 4 MiB sliding window
+    const maxWsBuffered = 3 * 1024 * 1024; // 3 MiB
+    const maxInflightBytes = 6 * 1024 * 1024; // 6 MiB sliding window
+
+    if (!tr._flowAnchorAt) {
+      tr._flowAnchorAt = Date.now();
+      tr._flowAnchorBytes = tr.transferredBytes || 0;
+    }
 
     while (offset < file.size || (file.size === 0 && offset === 0)) {
       if (tr.cancelled || tr.paused) return;
@@ -1402,10 +1591,13 @@
     const fromPeerId = header.from;
     if (!fromPeerId) return;
     const tr = getTransfer(fromPeerId, header.transferId);
-    if (tr && tr.transport !== 'relay') {
-      tr.transport = 'relay';
-      state.connectionMethod = 'internet-relay';
-      updateSessionChrome();
+    if (tr) {
+      tr.relayMode = 'binary';
+      if (tr.transport !== 'relay') {
+        tr.transport = 'relay';
+        state.connectionMethod = 'internet-relay';
+        updateSessionChrome();
+      }
     }
     const nextBytes = appendIncomingChunk(fromPeerId, header.transferId, header.fileId, payload, header.crc32, header.offset);
     if (typeof nextBytes === 'number' && typeof header.chunkIndex === 'number' && (header.chunkIndex % 8 === 7)) {
@@ -1421,10 +1613,13 @@
 
   function handleRelayChunk(msg) {
     const tr = getTransfer(msg.from, msg.transferId);
-    if (tr && tr.transport !== 'relay') {
-      tr.transport = 'relay';
-      state.connectionMethod = 'internet-relay';
-      updateSessionChrome();
+    if (tr) {
+      tr.relayMode = 'json';
+      if (tr.transport !== 'relay') {
+        tr.transport = 'relay';
+        state.connectionMethod = 'internet-relay';
+        updateSessionChrome();
+      }
     }
     const raw = atob(msg.dataB64 || '');
     const payload = new Uint8Array(raw.length);
@@ -1460,6 +1655,11 @@
     const tr = getTransfer(peerId, transferId);
     if (!tr || tr.cancelled) return;
     if (expectedCrc && crc32Hex(payloadUint8) !== expectedCrc.toLowerCase()) return;
+
+    if (!tr._flowAnchorAt) {
+      tr._flowAnchorAt = Date.now() - 50;
+      tr._flowAnchorBytes = tr.transferredBytes || 0;
+    }
 
     const prevFileBytes = tr.receivedBytesByFile.get(fileId) || 0;
     if (typeof offset === 'number') {
@@ -1672,7 +1872,8 @@
       <div class="telemetry-row">
         <span id="${domId}-telemetry">${escHtml(telemetryStr)}</span>
         <div style="display:flex;gap:6px;flex-wrap:wrap">
-          <span class="meta-pill cobalt">${escHtml(connLabel)}</span>
+          <span class="meta-pill cobalt" id="${domId}-transport">${escHtml(transportBadgeLabel(tr))}</span>
+          <span class="meta-pill">${escHtml(connLabel)}</span>
           ${isOut ? `<span class="meta-pill" id="${domId}-chunk">${escHtml(t('chunkBadge', { size: formatSize(tr.currentChunkSize || CHUNK_SIZE) }))}</span>` : ''}
           ${tr.status === 'completed' ? `<span class="meta-pill green">${escHtml(t('verifiedBadge'))}</span>` : ''}
         </div>
@@ -1726,6 +1927,7 @@
         if (tr.paused) {
           tr.paused = false;
           tr.status = 'transferring';
+          resetTransferSpeedMeter(tr);
           if (isOut) {
             const resumeOffsets = tr.sentOffsets ? Object.fromEntries(tr.sentOffsets.entries()) : {};
             wsSend({ type: 'transfer_resume', to: tr.peerId, transferId: tr.transferId, resumeOffsets });
@@ -1740,6 +1942,7 @@
         } else {
           tr.paused = true;
           tr.status = 'paused';
+          if (tr._httpAbort) { try { tr._httpAbort.abort(); } catch (_) {} tr._httpAbort = null; }
           wsSend({ type: 'transfer_pause', to: tr.peerId, transferId: tr.transferId });
           renderTransferCard(tr);
           if (!isOut) updateReceiveHero();
@@ -1753,6 +1956,7 @@
       cancelBtn.onclick = () => {
         tr.cancelled = true;
         tr.status = 'cancelled';
+        if (tr._httpAbort) { try { tr._httpAbort.abort(); } catch (_) {} tr._httpAbort = null; }
         if (tr.opfsWriters) {
           tr.opfsWriters.forEach(entry => {
             if (entry.writable) { try { entry.writable.abort(); } catch (_) {} entry.writable = null; }
@@ -1778,6 +1982,10 @@
     const ch = $(`${domId}-chunk`);
     if (ch && tr.currentChunkSize) {
       ch.textContent = t('chunkBadge', { size: formatSize(tr.currentChunkSize) });
+    }
+    const trBadge = $(`${domId}-transport`);
+    if (trBadge) {
+      trBadge.textContent = transportBadgeLabel(tr);
     }
   }
 
