@@ -1,5 +1,6 @@
 package com.hotdrop.android
 
+import com.hotdrop.android.core.BackgroundControlQueue
 import com.hotdrop.android.core.HostTransferCoordinator
 import com.hotdrop.android.core.HotDropSessionEngine
 import com.hotdrop.android.core.HttpProtocolUtils
@@ -366,6 +367,26 @@ class CoreProtocolTest {
             assertEquals("tr_shared", complete["transferId"])
             assertEquals(true, complete["verified"])
 
+            // Relay peer offering "webrtc" must still receive transport="relay" (never "http")
+            val relayCoord = HostTransferCoordinator(
+                stagingDir = staging,
+                receivedDir = received,
+                sendTargetedMessage = { peerId, msg -> engine.sendToPeer(peerId, msg) },
+                isRelayPeer = { peerId -> peerId == browserAId }
+            )
+            relayCoord.handleTargetedMessage(
+                browserAId,
+                "Browser A",
+                mapOf(
+                    "type" to "transfer_offer",
+                    "transferId" to "tr_rel_legacy",
+                    "transport" to "webrtc",
+                    "files" to listOf(mapOf("fileId" to "f_r1", "name" to "r.bin", "size" to 128))
+                )
+            )
+            assertTrue(relayCoord.acceptIncomingOffer(browserAId, "tr_rel_legacy"))
+            assertEquals("relay", browserA.messages.last()["transport"])
+
             // Outgoing transfer remote pause + resume with resumeOffsets
             val outItem = HostTransferCoordinator.TransferFileItem("f_out", "clip.mp4", 4096L, "video/mp4")
             coordinator.createOutgoingOffer(browserBId, "Browser B", "tr_out1", "relay", listOf(outItem)) { null }
@@ -395,8 +416,60 @@ class CoreProtocolTest {
             val resumedOut = coordinator.snapshotTransfers().first { it.transferId == "tr_out1" }
             assertEquals("transferring", resumedOut.status)
             assertEquals(2048L, resumedOut.files.first().transferredBytes)
+
+            // Broken socket sink must not throw uncaught exception from sendToPeer
+            val flakeyEngine = HotDropSessionEngine(initialDeviceName = "Host")
+            var calls = 0
+            val flakyId = flakeyEngine.handleHello(
+                object : HotDropSessionEngine.ClientSink {
+                    override val remoteAddress: String = "10.0.0.9"
+                    override fun sendJson(json: String) {
+                        calls++
+                        if (calls > 1) throw java.io.IOException("Simulated broken pipe")
+                    }
+                    override fun closeConnection() {}
+                },
+                JsonMini.stringify(
+                    mapOf(
+                        "type" to "hello",
+                        "action" to "join",
+                        "sessionId" to flakeyEngine.sessionId,
+                        "token" to flakeyEngine.token,
+                        "deviceName" to "Flaky",
+                        "platform" to "web"
+                    )
+                )
+            )!!
+            assertFalse(flakeyEngine.sendToPeer(flakyId, mapOf("type" to "transfer_accept", "to" to flakyId, "transferId" to "tr_x")))
         } finally {
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun backgroundControlQueueRunsOffCallerThreadAndSurvivesExceptions() {
+        val callerThreadId = Thread.currentThread().threadId()
+        val queue = BackgroundControlQueue("TestControlQueue")
+        val latch = java.util.concurrent.CountDownLatch(2)
+        val executedThreadIds = java.util.Collections.synchronizedList(ArrayList<Long>())
+        val order = java.util.Collections.synchronizedList(ArrayList<String>())
+        try {
+            queue.submit {
+                executedThreadIds.add(Thread.currentThread().threadId())
+                order.add("first")
+                latch.countDown()
+                throw IllegalStateException("Simulated transient socket error")
+            }
+            queue.submit {
+                executedThreadIds.add(Thread.currentThread().threadId())
+                order.add("second")
+                latch.countDown()
+            }
+            assertTrue(latch.await(3, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(listOf("first", "second"), order)
+            assertTrue(executedThreadIds.all { it != callerThreadId })
+        } finally {
+            queue.shutdownNow()
         }
     }
 }

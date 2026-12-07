@@ -461,8 +461,12 @@ class HotDropSessionEngine(
             payload["from"] = hostPeerId
         }
         val sink = clientSinks[targetPeerId] ?: return false
-        sink.sendJson(JsonMini.stringify(payload))
-        return true
+        return try {
+            sink.sendJson(JsonMini.stringify(payload))
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun buildSessionApiMap(joinUrl: String, connectivity: Map<String, Boolean>): Map<String, Any?> {

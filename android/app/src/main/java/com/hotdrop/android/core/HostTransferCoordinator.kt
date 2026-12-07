@@ -16,6 +16,7 @@ class HostTransferCoordinator(
     private val stagingDir: File,
     private val receivedDir: File,
     private val sendTargetedMessage: (targetPeerId: String, message: Map<String, Any?>) -> Boolean,
+    private val isRelayPeer: (peerId: String) -> Boolean = { false },
     private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
 
@@ -277,7 +278,7 @@ class HostTransferCoordinator(
             tr.status = "transferring"
         }
 
-        val replyTransport = if (tr.transport == "relay") "relay" else "http"
+        val replyTransport = if (tr.transport == "relay" || isRelayPeer(peerId)) "relay" else "http"
         sendTargetedMessage(
             peerId,
             linkedMapOf(

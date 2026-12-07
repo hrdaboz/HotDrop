@@ -369,14 +369,14 @@ class MainActivity : Activity(), HotDropService.StateObserver {
                 addCategory(Intent.CATEGORY_OPENABLE)
                 type = "*/*"
                 putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
             }
             startActivityForResult(intent, REQ_PICK_FILES)
         }
 
         btnPickFolder.setOnClickListener {
             val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
             }
             startActivityForResult(intent, REQ_PICK_FOLDER)
         }
@@ -409,8 +409,14 @@ class MainActivity : Activity(), HotDropService.StateObserver {
                     data.data?.let { uris.add(it) }
                 }
                 ioExecutor.execute {
-                    val added = uris.mapNotNull { resolveUriMeta(it) }
+                    val added = uris.mapNotNull { uri ->
+                        try {
+                            contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        } catch (_: Exception) {}
+                        resolveUriMeta(uri)
+                    }
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         pickedFiles.addAll(added)
                         renderPickedFiles()
                     }
@@ -420,9 +426,13 @@ class MainActivity : Activity(), HotDropService.StateObserver {
             REQ_PICK_FOLDER -> {
                 val treeUri = data.data ?: return
                 ioExecutor.execute {
+                    try {
+                        contentResolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    } catch (_: Exception) {}
                     val collected = ArrayList<HotDropService.PickedFile>()
                     collectTreeFiles(treeUri, DocumentsContract.getTreeDocumentId(treeUri), collected, 0)
                     runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
                         pickedFiles.addAll(collected)
                         renderPickedFiles()
                     }
@@ -555,6 +565,7 @@ class MainActivity : Activity(), HotDropService.StateObserver {
 
     override fun onUiStateChanged(state: HotDropService.UiSnapshot) {
         runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
             latestSnapshot = state
             renderSnapshot(state)
         }

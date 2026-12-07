@@ -20,6 +20,7 @@ import android.provider.MediaStore
 import com.hotdrop.android.HotDropApplication
 import com.hotdrop.android.MainActivity
 import com.hotdrop.android.R
+import com.hotdrop.android.core.BackgroundControlQueue
 import com.hotdrop.android.core.HostTransferCoordinator
 import com.hotdrop.android.core.HotDropSessionEngine
 import com.hotdrop.android.net.ConnectivityMonitor
@@ -91,7 +92,15 @@ class HotDropService : Service() {
     private val binder = LocalBinder()
     private val observers = CopyOnWriteArrayList<StateObserver>()
     private val rng = SecureRandom()
+    private val controlQueue = BackgroundControlQueue("HotDropControlThread")
+    private val exportExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private val relaySendExecutor: ExecutorService = Executors.newCachedThreadPool()
+
+    @Volatile
+    private var lastNotifyMs = 0L
+
+    @Volatile
+    private var lastStateSignature = ""
 
     private lateinit var engine: HotDropSessionEngine
     private lateinit var transferCoordinator: HostTransferCoordinator
@@ -135,11 +144,23 @@ class HotDropService : Service() {
                 } else {
                     engine.sendToPeer(targetPeerId, msg)
                 }
+            },
+            isRelayPeer = { peerId ->
+                relayStatus.connected && relayPeerIds.contains(peerId)
             }
         )
 
         transferCoordinator.listener = object : HostTransferCoordinator.Listener {
             override fun onTransfersChanged(transfers: List<HostTransferCoordinator.TransferState>) {
+                val statusSig = transfers.joinToString("|") {
+                    "${it.key}:${it.status}:${it.files.count { f -> f.exportUriString != null }}"
+                }
+                val now = System.currentTimeMillis()
+                if (statusSig == lastStateSignature && (now - lastNotifyMs) < 200L) {
+                    return
+                }
+                lastStateSignature = statusSig
+                lastNotifyMs = now
                 notifyObserversAndNotification()
             }
 
@@ -148,14 +169,24 @@ class HotDropService : Service() {
                 fileItem: HostTransferCoordinator.TransferFileItem,
                 file: File
             ) {
-                val exported = exportToDownloads(file, fileItem.name, fileItem.mime)
-                    ?: HotDropFileProvider.getUriForReceivedFile(this@HotDropService, file)
-                if (exported != null) {
+                val providerUri = HotDropFileProvider.getUriForReceivedFile(this@HotDropService, file)
+                if (providerUri != null) {
                     transferCoordinator.updateExportedUri(
                         transfer.transferId,
                         fileItem.fileId,
-                        exported.toString()
+                        providerUri.toString()
                     )
+                }
+                val cleanMime = fileItem.mime.substringBefore(';').ifBlank { "application/octet-stream" }
+                exportExecutor.execute {
+                    val exported = exportToDownloads(file, fileItem.name, cleanMime)
+                    if (exported != null) {
+                        transferCoordinator.updateExportedUri(
+                            transfer.transferId,
+                            fileItem.fileId,
+                            exported.toString()
+                        )
+                    }
                 }
             }
         }
@@ -274,8 +305,14 @@ class HotDropService : Service() {
             }
         }
 
-        val port = localServer.start()
-        serverStarted = port > 0
+        acquireLocks()
+        promoteToForeground()
+
+        controlQueue.submit {
+            val port = localServer.start()
+            serverStarted = port > 0
+            notifyObserversAndNotification()
+        }
 
         connectivityMonitor.start(object : ConnectivityMonitor.Listener {
             override fun onNetworkStateChanged(state: ConnectivityMonitor.NetworkState) {
@@ -286,13 +323,12 @@ class HotDropService : Service() {
                     ConnectivityMonitor.TransportMethod.INTERNET_ONLY -> "internet-relay"
                     ConnectivityMonitor.TransportMethod.OFFLINE -> null
                 }
-                engine.updateHostPresence(connectionMethod = methodTag)
-                notifyObserversAndNotification()
+                controlQueue.submit {
+                    engine.updateHostPresence(connectionMethod = methodTag)
+                    notifyObserversAndNotification()
+                }
             }
         })
-
-        acquireLocks()
-        promoteToForeground()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -316,10 +352,14 @@ class HotDropService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
-        relayClient.disconnect()
-        relaySendExecutor.shutdownNow()
         connectivityMonitor.stop()
-        localServer.stop()
+        Thread({
+            try { relayClient.disconnect() } catch (_: Exception) {}
+            try { localServer.stop() } catch (_: Exception) {}
+        }, "HotDropStopThread").start()
+        controlQueue.shutdownNow()
+        exportExecutor.shutdownNow()
+        relaySendExecutor.shutdownNow()
         serverStarted = false
         releaseLocks()
         super.onDestroy()
@@ -368,16 +408,20 @@ class HotDropService : Service() {
     }
 
     fun refreshSessionAndNetwork(rotateSessionId: Boolean = false) {
-        engine.refreshSession(rotateSessionId = rotateSessionId)
-        connectivityMonitor.refresh()
-        notifyObserversAndNotification()
+        controlQueue.submit {
+            engine.refreshSession(rotateSessionId = rotateSessionId)
+            connectivityMonitor.refresh()
+            notifyObserversAndNotification()
+        }
     }
 
     fun switchToLanMode() {
-        connectivityMonitor.stopLocalHotspot()
-        connectivityMonitor.stopWifiDirectGroup()
-        connectivityMonitor.refresh()
-        notifyObserversAndNotification()
+        controlQueue.submit {
+            connectivityMonitor.stopLocalHotspot()
+            connectivityMonitor.stopWifiDirectGroup()
+            connectivityMonitor.refresh()
+            notifyObserversAndNotification()
+        }
     }
 
     fun startHotspotMode(onError: (String) -> Unit) {
@@ -391,103 +435,120 @@ class HotDropService : Service() {
     fun connectInternetRelay(serverUrl: String) {
         relayStatus = RelayStatus(connecting = true, connected = false, serverUrl = serverUrl.trim(), error = null)
         notifyObserversAndNotification()
-        relayClient.connect(serverUrl)
+        controlQueue.submit {
+            relayClient.connect(serverUrl)
+        }
     }
 
     fun disconnectInternetRelay() {
-        relayClient.disconnect()
-        relayPeerIds.clear()
-        relayPeers = emptyList()
-        relayStatus = RelayStatus(connecting = false, connected = false, serverUrl = relayStatus.serverUrl)
-        notifyObserversAndNotification()
+        controlQueue.submit {
+            relayClient.disconnect()
+            relayPeerIds.clear()
+            relayPeers = emptyList()
+            relayStatus = RelayStatus(connecting = false, connected = false, serverUrl = relayStatus.serverUrl)
+            notifyObserversAndNotification()
+        }
     }
 
     fun acceptIncomingOffer(peerId: String, transferId: String) {
-        transferCoordinator.acceptIncomingOffer(peerId, transferId)
+        controlQueue.submit {
+            transferCoordinator.acceptIncomingOffer(peerId, transferId)
+        }
     }
 
     fun rejectIncomingOffer(peerId: String, transferId: String) {
-        transferCoordinator.rejectIncomingOffer(peerId, transferId)
+        controlQueue.submit {
+            transferCoordinator.rejectIncomingOffer(peerId, transferId)
+        }
     }
 
     fun pauseTransfer(peerId: String, transferId: String) {
-        transferCoordinator.pauseTransfer(peerId, transferId)
+        controlQueue.submit {
+            transferCoordinator.pauseTransfer(peerId, transferId)
+        }
     }
 
     fun resumeTransfer(peerId: String, transferId: String) {
-        transferCoordinator.resumeTransfer(peerId, transferId)
-        val tr = transferCoordinator.snapshotTransfers()
-            .firstOrNull { it.peerId == peerId && it.transferId == transferId }
-        if (tr != null && tr.direction == HostTransferCoordinator.Direction.OUTGOING && tr.transport == "relay") {
-            startRelayOutgoingPump(tr)
+        controlQueue.submit {
+            transferCoordinator.resumeTransfer(peerId, transferId)
+            val tr = transferCoordinator.snapshotTransfers()
+                .firstOrNull { it.peerId == peerId && it.transferId == transferId }
+            if (tr != null && tr.direction == HostTransferCoordinator.Direction.OUTGOING && tr.transport == "relay") {
+                startRelayOutgoingPump(tr)
+            }
         }
     }
 
     fun cancelTransfer(peerId: String, transferId: String) {
-        transferCoordinator.cancelTransfer(peerId, transferId)
+        controlQueue.submit {
+            transferCoordinator.cancelTransfer(peerId, transferId)
+        }
     }
 
     fun clearFinishedTransfers() {
-        transferCoordinator.clearFinishedTransfers()
+        controlQueue.submit {
+            transferCoordinator.clearFinishedTransfers()
+        }
     }
 
     fun sendFilesToPeers(targetPeerId: String?, pickedFiles: List<PickedFile>) {
         if (pickedFiles.isEmpty()) return
-        val snap = currentSnapshot()
-        val remotePeers = snap.peers.filter { !it.isHost && it.peerId != relayStatus.myPeerId }
-        val targets = when {
-            !targetPeerId.isNullOrBlank() -> remotePeers.filter { it.peerId == targetPeerId }
-            else -> {
-                val receivers = remotePeers.filter { it.role == "receive" }
-                if (receivers.isNotEmpty()) receivers else remotePeers
-            }
-        }
-        if (targets.isEmpty()) return
-
-        for (target in targets) {
-            val transferId = "tr_${randomHex(6)}"
-            val isRelayPeer = relayStatus.connected && relayPeerIds.contains(target.peerId)
-            val transport = if (isRelayPeer) "relay" else "http"
-            val wireItems = ArrayList<HostTransferCoordinator.TransferFileItem>(pickedFiles.size)
-
-            for ((idx, pf) in pickedFiles.withIndex()) {
-                val fileId = "f_${idx}_${randomHex(4)}"
-                sharedUrisByFileId[fileId] = pf
-                if (!isRelayPeer) {
-                    localServer.registerSharedFile(object : HotDropLocalServer.SharedFileSource {
-                        override val fileId: String = fileId
-                        override val name: String = pf.name
-                        override val size: Long = pf.size
-                        override val mimeType: String = pf.mimeType
-                        override fun openStream(): InputStream {
-                            return contentResolver.openInputStream(pf.uri)
-                                ?: throw IllegalStateException("Cannot open ${pf.uri}")
-                        }
-                    })
+        controlQueue.submit {
+            val snap = currentSnapshot()
+            val remotePeers = snap.peers.filter { !it.isHost && it.peerId != relayStatus.myPeerId }
+            val targets = when {
+                !targetPeerId.isNullOrBlank() -> remotePeers.filter { it.peerId == targetPeerId }
+                else -> {
+                    val receivers = remotePeers.filter { it.role == "receive" }
+                    if (receivers.isNotEmpty()) receivers else remotePeers
                 }
-                wireItems.add(
-                    HostTransferCoordinator.TransferFileItem(
-                        fileId = fileId,
-                        name = pf.name,
-                        size = pf.size,
-                        mime = pf.mimeType
+            }
+            if (targets.isEmpty()) return@submit
+
+            for (target in targets) {
+                val transferId = "tr_${randomHex(6)}"
+                val isRelayPeer = relayStatus.connected && relayPeerIds.contains(target.peerId)
+                val transport = if (isRelayPeer) "relay" else "http"
+                val wireItems = ArrayList<HostTransferCoordinator.TransferFileItem>(pickedFiles.size)
+
+                for ((idx, pf) in pickedFiles.withIndex()) {
+                    val fileId = "f_${idx}_${randomHex(4)}"
+                    sharedUrisByFileId[fileId] = pf
+                    if (!isRelayPeer) {
+                        localServer.registerSharedFile(object : HotDropLocalServer.SharedFileSource {
+                            override val fileId: String = fileId
+                            override val name: String = pf.name
+                            override val size: Long = pf.size
+                            override val mimeType: String = pf.mimeType
+                            override fun openStream(): InputStream {
+                                return contentResolver.openInputStream(pf.uri)
+                                    ?: throw IllegalStateException("Cannot open ${pf.uri}")
+                            }
+                        })
+                    }
+                    wireItems.add(
+                        HostTransferCoordinator.TransferFileItem(
+                            fileId = fileId,
+                            name = pf.name,
+                            size = pf.size,
+                            mime = pf.mimeType
+                        )
                     )
+                }
+
+                val lanSess = engine.snapshot()
+                transferCoordinator.createOutgoingOffer(
+                    targetPeerId = target.peerId,
+                    targetPeerName = target.deviceName,
+                    transferId = transferId,
+                    transport = transport,
+                    files = wireItems,
+                    downloadUrlBuilder = { item ->
+                        if (isRelayPeer) null
+                        else "/api/download/${item.fileId}?session=${lanSess.sessionId}&token=${lanSess.token}&transferId=$transferId"
+                    }
                 )
             }
-
-            val hostIp = connectivityMonitor.currentState.activeIp ?: "127.0.0.1"
-            val lanSess = engine.snapshot()
-            transferCoordinator.createOutgoingOffer(
-                targetPeerId = target.peerId,
-                targetPeerName = target.deviceName,
-                transferId = transferId,
-                transport = transport,
-                files = wireItems,
-                downloadUrlBuilder = { item ->
-                    if (isRelayPeer) null
-                    else "http://$hostIp:${localServer.boundPort}/api/download/${item.fileId}?session=${lanSess.sessionId}&token=${lanSess.token}&transferId=$transferId"
-                }
-            )
         }
     }
 

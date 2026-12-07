@@ -774,8 +774,15 @@
 
     for (const targetPeer of targets) {
       const transferId = `tr_${randomHex(6)}`;
-      const isAndroidLan = targetPeer.platform === 'android' && state.mode === 'lan';
-      const transport = isAndroidLan ? 'http' : 'webrtc';
+      const caps = targetPeer.capabilities || {};
+      let transport;
+      if (targetPeer.platform === 'android' && state.mode === 'lan' && caps.httpTransfer !== false) {
+        transport = 'http';
+      } else if (caps.webrtc === false) {
+        transport = 'relay';
+      } else {
+        transport = 'webrtc';
+      }
       const initialChunk = transport === 'http' ? HTTP_MIN_CHUNK : CHUNK_SIZE;
       const thumbUrls = new Map();
 
@@ -877,6 +884,22 @@
     }
   }
 
+  function resolveLanDownloadUrl(rawUrl) {
+    if (!rawUrl) return rawUrl;
+    try {
+      const baseOrigin = HTTP_BASE || location.origin;
+      const u = new URL(rawUrl, baseOrigin);
+      if ((u.hostname === '127.0.0.1' || u.hostname === '0.0.0.0') &&
+          location.hostname !== '127.0.0.1' && location.hostname !== 'localhost' && !HTTP_BASE) {
+        u.protocol = location.protocol;
+        u.host = location.host;
+      }
+      return u.toString();
+    } catch (_) {
+      return rawUrl;
+    }
+  }
+
   function acceptIncomingTransfer(tr) {
     tr.status = 'transferring';
     tr.startedAt = Date.now();
@@ -901,14 +924,20 @@
     // In LAN HTTP mode, if sender supplied direct downloadUrl, stream directly via browser download!
     if (tr.transport === 'http') {
       let receivedSum = 0;
+      let dlIdx = 0;
       for (const f of tr.files) {
         if (f.downloadUrl) {
-          const url = f.downloadUrl;
+          const url = resolveLanDownloadUrl(f.downloadUrl);
           tr.downloadUrls.set(f.fileId, url);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = f.name.split('/').pop();
-          a.click();
+          const delayMs = dlIdx * 250;
+          dlIdx++;
+          setTimeout(() => {
+            if (tr.cancelled) return;
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = f.name.split('/').pop();
+            a.click();
+          }, delayMs);
           const fSize = f.size || 0;
           tr.receivedBytesByFile.set(f.fileId, fSize);
           receivedSum += fSize;
@@ -1049,14 +1078,40 @@
         renderTransferCard(tr);
         showToast(t('toastSent', { name: tr.files[0]?.name || 'files' }), 'success');
       }
+    } catch (_) {
+      if (!tr.cancelled && !tr.paused) {
+        tr.status = 'error';
+        renderTransferCard(tr);
+      }
     } finally {
       tr.pumping = false;
     }
   }
 
+  async function queryHttpUploadedOffset(transferId, fileId) {
+    try {
+      const res = await fetch(
+        `${HTTP_BASE}/api/upload/${encodeURIComponent(transferId)}/${encodeURIComponent(fileId)}`,
+        {
+          method: 'HEAD',
+          headers: {
+            'X-HotDrop-Session': state.sessionId,
+            'X-HotDrop-Token': state.token || ''
+          }
+        }
+      );
+      if (res.ok) {
+        const val = Number(res.headers.get('X-Received-Bytes') || 0);
+        if (Number.isFinite(val) && val >= 0) return val;
+      }
+    } catch (_) {}
+    return null;
+  }
+
   async function uploadFileHttp(tr, fMeta, file, startOffset) {
     let offset = startOffset;
     let chunkSize = Math.min(HTTP_MAX_CHUNK, Math.max(HTTP_MIN_CHUNK, tr.currentChunkSize || HTTP_MIN_CHUNK));
+    let retries = 0;
     while (offset < file.size || (file.size === 0 && offset === 0)) {
       if (tr.cancelled || tr.paused) return;
       const t0 = performance.now();
@@ -1077,12 +1132,32 @@
       if (file.size > 0) {
         headers['Content-Range'] = `bytes ${offset}-${end - 1}/${file.size}`;
       }
-      const res = await fetch(`${HTTP_BASE}/api/upload`, { method: 'POST', headers, body: buf });
-      if (!res.ok) {
+      let res = null;
+      try {
+        res = await fetch(`${HTTP_BASE}/api/upload`, { method: 'POST', headers, body: buf });
+      } catch (_) {
+        res = null;
+      }
+      if (!res || !res.ok) {
+        if (tr.cancelled || tr.paused) return;
+        const canRetry = (!res || res.status >= 500) && retries < 2;
+        if (canRetry) {
+          retries++;
+          await new Promise(r => setTimeout(r, 300 * retries));
+          const serverOffset = await queryHttpUploadedOffset(tr.transferId, fMeta.fileId);
+          if (serverOffset !== null && serverOffset >= offset && serverOffset <= file.size) {
+            offset = serverOffset;
+            if (tr.sentOffsets) tr.sentOffsets.set(fMeta.fileId, offset);
+            recomputeOutgoingBytes(tr);
+            if (file.size > 0 && offset >= file.size) break;
+          }
+          continue;
+        }
         tr.status = 'error';
         renderTransferCard(tr);
         return;
       }
+      retries = 0;
       const dt = performance.now() - t0;
       chunkSize = adaptChunkSize(chunkSize, buf.byteLength, dt, HTTP_MIN_CHUNK, HTTP_MAX_CHUNK);
       tr.currentChunkSize = chunkSize;

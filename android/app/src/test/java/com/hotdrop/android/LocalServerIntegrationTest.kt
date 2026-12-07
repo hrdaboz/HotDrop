@@ -188,6 +188,51 @@ class LocalServerIntegrationTest {
             badUpload.outputStream.use { it.write("12345".toByteArray()) }
             assertEquals(400, badUpload.responseCode)
 
+            // 5c. 0-byte file upload succeeds cleanly
+            val zeroUp = URI.create("http://127.0.0.1:$port/api/upload").toURL().openConnection() as HttpURLConnection
+            zeroUp.requestMethod = "POST"
+            zeroUp.doOutput = true
+            zeroUp.setRequestProperty("X-HotDrop-Session", engine.sessionId)
+            zeroUp.setRequestProperty("X-HotDrop-Token", engine.token)
+            zeroUp.setRequestProperty("X-Transfer-Id", "tr_zero")
+            zeroUp.setRequestProperty("X-File-Id", "f_zero")
+            zeroUp.setRequestProperty("X-File-Name", "empty.txt")
+            zeroUp.setRequestProperty("X-File-Size", "0")
+            zeroUp.setRequestProperty("X-Chunk-Offset", "0")
+            zeroUp.outputStream.use { /* 0 bytes */ }
+            assertEquals(200, zeroUp.responseCode)
+            val emptyFile = File(File(receivedDir, "tr_zero"), "empty.txt")
+            assertTrue(emptyFile.exists())
+            assertEquals(0L, emptyFile.length())
+
+            // 5d. Large multi-chunk (1 MiB) HTTP upload with CRC32
+            val bigSize = 1024 * 1024
+            val bigPayload = ByteArray(bigSize) { (it * 31 + 7).toByte() }
+            val chunkLen = 256 * 1024
+            var bigOff = 0
+            while (bigOff < bigSize) {
+                val end = minOf(bigSize, bigOff + chunkLen)
+                val slice = bigPayload.copyOfRange(bigOff, end)
+                val upChunk = URI.create("http://127.0.0.1:$port/api/upload").toURL().openConnection() as HttpURLConnection
+                upChunk.requestMethod = "POST"
+                upChunk.doOutput = true
+                upChunk.setRequestProperty("X-HotDrop-Session", engine.sessionId)
+                upChunk.setRequestProperty("X-HotDrop-Token", engine.token)
+                upChunk.setRequestProperty("X-Transfer-Id", "tr_big")
+                upChunk.setRequestProperty("X-File-Id", "f_big")
+                upChunk.setRequestProperty("X-File-Name", "big.bin")
+                upChunk.setRequestProperty("X-File-Size", bigSize.toString())
+                upChunk.setRequestProperty("Content-Range", "bytes $bigOff-${end - 1}/$bigSize")
+                upChunk.setRequestProperty("X-Chunk-CRC32", crcHex(slice))
+                upChunk.outputStream.use { it.write(slice) }
+                assertEquals(200, upChunk.responseCode)
+                bigOff = end
+            }
+            val bigDest = File(File(receivedDir, "tr_big"), "big.bin")
+            assertTrue(bigDest.exists())
+            assertEquals(bigSize.toLong(), bigDest.length())
+            assertTrue(bigPayload.contentEquals(bigDest.readBytes()))
+
             // 6. Real WebSocket TCP handshake + hello + role_select + explicit accept + upload + complete
             Socket("127.0.0.1", port).use { wsSock ->
                 val out = wsSock.getOutputStream()

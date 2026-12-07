@@ -121,19 +121,31 @@ class HotDropLocalServer(
 
     private fun handleConnection(socket: Socket) {
         socket.use { sock ->
-            val input = BufferedInputStream(sock.getInputStream(), BUFFER_SIZE)
-            val output = BufferedOutputStream(sock.getOutputStream(), BUFFER_SIZE)
-            val lines = readHeaderLines(input) ?: return
-            val req = HttpProtocolUtils.parseRequestHead(lines) ?: return
+            try {
+                sock.soTimeout = 30_000
+                val input = BufferedInputStream(sock.getInputStream(), BUFFER_SIZE)
+                val output = BufferedOutputStream(sock.getOutputStream(), BUFFER_SIZE)
+                val lines = readHeaderLines(input) ?: return
+                val req = HttpProtocolUtils.parseRequestHead(lines) ?: return
 
-            val upgrade = req.header("upgrade")
-            val wsKey = req.header("sec-websocket-key")
-            if (upgrade != null && upgrade.equals("websocket", ignoreCase = true) && !wsKey.isNullOrBlank()) {
-                handleWebSocket(sock, input, output, wsKey)
-                return
+                val upgrade = req.header("upgrade")
+                val wsKey = req.header("sec-websocket-key")
+                if (upgrade != null && upgrade.equals("websocket", ignoreCase = true) && !wsKey.isNullOrBlank()) {
+                    sock.soTimeout = 0
+                    handleWebSocket(sock, input, output, wsKey)
+                    return
+                }
+
+                val expect = req.header("expect")
+                if (expect != null && expect.equals("100-continue", ignoreCase = true)) {
+                    output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                    output.flush()
+                }
+
+                handleHttp(sock, req, input, output)
+            } catch (_: Exception) {
+                // Client disconnected or timed out; socket closes cleanly in use{}
             }
-
-            handleHttp(sock, req, input, output)
         }
     }
 
