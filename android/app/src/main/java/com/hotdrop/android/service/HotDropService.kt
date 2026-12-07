@@ -23,6 +23,7 @@ import com.hotdrop.android.R
 import com.hotdrop.android.core.BackgroundControlQueue
 import com.hotdrop.android.core.HostTransferCoordinator
 import com.hotdrop.android.core.HotDropSessionEngine
+import com.hotdrop.android.core.WebSocketCodec
 import com.hotdrop.android.net.ConnectivityMonitor
 import com.hotdrop.android.net.InternetSignalingClient
 import com.hotdrop.android.provider.HotDropFileProvider
@@ -30,7 +31,6 @@ import com.hotdrop.android.server.HotDropLocalServer
 import java.io.File
 import java.io.InputStream
 import java.security.SecureRandom
-import java.util.Base64
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -247,6 +247,18 @@ class HotDropService : Service() {
                     }
                 }
             }
+
+            override fun onHostBinaryRelayChunk(
+                fromPeerId: String,
+                header: Map<String, Any?>,
+                frameData: ByteArray,
+                payloadOffset: Int,
+                payloadLength: Int
+            ) {
+                transferCoordinator.handleIncomingBinaryRelayChunk(
+                    fromPeerId, header, frameData, payloadOffset, payloadLength
+                )
+            }
         }
 
         relayClient.listener = object : InternetSignalingClient.Listener {
@@ -290,6 +302,18 @@ class HotDropService : Service() {
                         startRelayOutgoingPump(tr)
                     }
                 }
+            }
+
+            override fun onRelayBinaryChunk(
+                fromPeerId: String,
+                header: Map<String, Any?>,
+                frameData: ByteArray,
+                payloadOffset: Int,
+                payloadLength: Int
+            ) {
+                transferCoordinator.handleIncomingBinaryRelayChunk(
+                    fromPeerId, header, frameData, payloadOffset, payloadLength
+                )
             }
 
             override fun onRelayDisconnected(reason: String?) {
@@ -562,26 +586,26 @@ class HotDropService : Service() {
         if (!activeRelayPumps.add(tr.key)) return
         relaySendExecutor.execute {
             try {
-                val chunkSize = 65536
+                val isInternetRelay = relayStatus.connected && relayPeerIds.contains(tr.peerId)
+                val chunkSize = 262_144
                 val buf = ByteArray(chunkSize)
                 for (item in tr.files) {
                     if (transferCoordinator.isTransferPausedOrCancelled(tr.transferId)) return@execute
                     if (item.completed) continue
                     if (item.size == 0L) {
-                        relayClient.sendMap(
-                            linkedMapOf(
-                                "type" to "relay_chunk",
-                                "to" to tr.peerId,
-                                "transferId" to tr.transferId,
-                                "fileId" to item.fileId,
-                                "chunkIndex" to 0,
-                                "offset" to 0L,
-                                "totalChunks" to 1L,
-                                "crc32" to "00000000",
-                                "encrypted" to false,
-                                "dataB64" to ""
-                            )
+                        val header = linkedMapOf<String, Any?>(
+                            "type" to "relay_chunk",
+                            "to" to tr.peerId,
+                            "from" to (if (isInternetRelay) relayStatus.myPeerId else engine.hostPeerId),
+                            "transferId" to tr.transferId,
+                            "fileId" to item.fileId,
+                            "chunkIndex" to 0,
+                            "offset" to 0L,
+                            "totalChunks" to 1L,
+                            "crc32" to "00000000"
                         )
+                        val frame = WebSocketCodec.encodeHd2Frame(header, ByteArray(0))
+                        if (isInternetRelay) relayClient.sendBinary(frame) else engine.sendBinaryToPeer(tr.peerId, frame)
                         continue
                     }
                     val pf = sharedUrisByFileId[item.fileId] ?: continue
@@ -600,30 +624,37 @@ class HotDropService : Service() {
                             }
                             while (true) {
                                 if (transferCoordinator.isTransferPausedOrCancelled(tr.transferId)) return@execute
-                                val n = inp.read(buf)
-                                if (n < 0) break
-                                val slice = if (n == buf.size) buf else buf.copyOf(n)
+                                var filled = 0
+                                while (filled < chunkSize) {
+                                    val n = inp.read(buf, filled, chunkSize - filled)
+                                    if (n < 0) break
+                                    filled += n
+                                }
+                                if (filled == 0) break
                                 val crc = CRC32()
-                                crc.update(slice)
+                                crc.update(buf, 0, filled)
                                 val crcHex = crc.value.toString(16).padStart(8, '0')
-                                val ok = relayClient.sendMap(
-                                    linkedMapOf(
-                                        "type" to "relay_chunk",
-                                        "to" to tr.peerId,
-                                        "transferId" to tr.transferId,
-                                        "fileId" to item.fileId,
-                                        "chunkIndex" to chunkIdx,
-                                        "offset" to offset,
-                                        "totalChunks" to maxOf(1L, (item.size + chunkSize - 1) / chunkSize),
-                                        "crc32" to crcHex,
-                                        "encrypted" to false,
-                                        "dataB64" to Base64.getEncoder().encodeToString(slice)
-                                    )
+                                val header = linkedMapOf<String, Any?>(
+                                    "type" to "relay_chunk",
+                                    "to" to tr.peerId,
+                                    "from" to (if (isInternetRelay) relayStatus.myPeerId else engine.hostPeerId),
+                                    "transferId" to tr.transferId,
+                                    "fileId" to item.fileId,
+                                    "chunkIndex" to chunkIdx,
+                                    "offset" to offset,
+                                    "totalChunks" to maxOf(1L, (item.size + chunkSize - 1) / chunkSize),
+                                    "crc32" to crcHex
                                 )
+                                val frame = WebSocketCodec.encodeHd2Frame(header, buf, 0, filled)
+                                val ok = if (isInternetRelay) {
+                                    relayClient.sendBinary(frame)
+                                } else {
+                                    engine.sendBinaryToPeer(tr.peerId, frame)
+                                }
                                 if (!ok) return@execute
-                                offset += n
+                                offset += filled
                                 chunkIdx++
-                                transferCoordinator.onDownloadBytesServed(tr.transferId, item.fileId, n.toLong())
+                                transferCoordinator.onDownloadBytesServed(tr.transferId, item.fileId, filled.toLong())
                             }
                         }
                     } catch (_: Exception) {

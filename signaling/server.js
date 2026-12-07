@@ -31,8 +31,11 @@ const TARGETED_RELAY_TYPES = new Set([
   'relay_ack',
 ]);
 
-const MAX_WS_PAYLOAD_BYTES = 512 * 1024; // 512 KiB max WS frame
-const MAX_RELAY_CHUNK_B64_LEN = 360 * 1024; // ~270 KiB decoded chunk max
+const MAX_WS_PAYLOAD_BYTES = 1024 * 1024; // 1 MiB max WS frame
+const MAX_RELAY_CHUNK_B64_LEN = 360 * 1024; // ~270 KiB decoded chunk max for JSON relay_chunk
+const MAX_BINARY_RELAY_PAYLOAD_BYTES = 512 * 1024; // 512 KiB max binary HD2\0 relay payload
+const MAX_HD2_HEADER_BYTES = 4096;
+const HD2_MAGIC = Buffer.from([0x48, 0x44, 0x32, 0x00]); // "HD2\0"
 const MAX_PEER_BUFFERED_BYTES = 4 * 1024 * 1024; // 4 MiB backpressure guard
 const DEFAULT_HEARTBEAT_MS = 30 * 1000;
 const ICE_CACHE_MS = 10 * 60 * 1000;
@@ -520,6 +523,7 @@ function createHotDropServer(options = {}) {
   const wss = new WebSocketServer({
     server: httpServer,
     maxPayload: MAX_WS_PAYLOAD_BYTES,
+    perMessageDeflate: false,
     verifyClient: ({ origin }) => {
       if (!allowedOrigins.length) return true;
       return allowedOrigins.includes((origin || '').replace(/\/+$/, ''));
@@ -547,9 +551,107 @@ function createHotDropServer(options = {}) {
     ws.peerId = generatePeerId();
     ws.remoteIp = req.socket ? req.socket.remoteAddress : 'unknown';
 
+    function handleBinaryRelayFrame(rawBuf) {
+      if (!ws.sessionId || !sessions.has(ws.sessionId)) {
+        sendError(ws, 'BAD_REQUEST', 'Must complete hello handshake before sending binary relay frames');
+        return;
+      }
+      const session = sessions.get(ws.sessionId);
+      const selfPeer = session.peers.get(ws.peerId);
+      if (!selfPeer) {
+        sendError(ws, 'BAD_REQUEST', 'Peer not registered in session');
+        return;
+      }
+      if (!Buffer.isBuffer(rawBuf)) rawBuf = Buffer.from(rawBuf);
+      if (rawBuf.length < 6 || !rawBuf.subarray(0, 4).equals(HD2_MAGIC)) {
+        sendError(ws, 'BAD_REQUEST', 'Binary frames must use HD2\\0 framing');
+        return;
+      }
+      const headerLen = rawBuf.readUInt16BE(4);
+      if (headerLen === 0 || headerLen > MAX_HD2_HEADER_BYTES || 6 + headerLen > rawBuf.length) {
+        sendError(ws, 'BAD_REQUEST', 'Invalid HD2\\0 header length');
+        return;
+      }
+      const payloadLen = rawBuf.length - (6 + headerLen);
+      if (payloadLen > MAX_BINARY_RELAY_PAYLOAD_BYTES) {
+        sendError(ws, 'PAYLOAD_TOO_LARGE', 'Binary relay_chunk exceeds max chunk size');
+        return;
+      }
+
+      let header;
+      try {
+        header = JSON.parse(rawBuf.toString('utf8', 6, 6 + headerLen));
+      } catch {
+        sendError(ws, 'BAD_REQUEST', 'Invalid HD2\\0 JSON header');
+        return;
+      }
+      if (!header || typeof header !== 'object') {
+        sendError(ws, 'BAD_REQUEST', 'Invalid HD2\\0 header object');
+        return;
+      }
+      if (header.type && header.type !== 'relay_chunk') {
+        sendError(ws, 'BAD_REQUEST', 'Binary HD2\\0 frame type must be relay_chunk');
+        return;
+      }
+      const targetId = typeof header.to === 'string' ? header.to : '';
+      if (!targetId) {
+        sendError(ws, 'BAD_REQUEST', 'Binary relay_chunk requires target peerId in "to"');
+        return;
+      }
+      if (targetId === ws.peerId) {
+        sendError(ws, 'BAD_REQUEST', 'Cannot target self');
+        return;
+      }
+      const targetPeer = session.peers.get(targetId);
+      if (!targetPeer) {
+        sendError(ws, 'PEER_NOT_FOUND', `Target peer ${targetId} is not in session`);
+        return;
+      }
+      if (typeof header.transferId !== 'string' || !header.transferId.trim() || header.transferId.length > 64) {
+        sendError(ws, 'BAD_REQUEST', 'Binary relay_chunk requires a valid transferId');
+        return;
+      }
+      if (typeof header.fileId !== 'string' || !header.fileId.trim() || header.fileId.length > 64) {
+        sendError(ws, 'BAD_REQUEST', 'Binary relay_chunk requires a valid fileId');
+        return;
+      }
+      if (!Number.isInteger(header.chunkIndex) || header.chunkIndex < 0 || !Number.isInteger(header.offset) || header.offset < 0) {
+        sendError(ws, 'BAD_REQUEST', 'Binary relay_chunk requires non-negative integer chunkIndex and offset');
+        return;
+      }
+      if (targetPeer.ws.bufferedAmount > MAX_PEER_BUFFERED_BYTES) {
+        sendError(ws, 'RATE_LIMITED', 'Target peer relay buffer full; slow down');
+        return;
+      }
+
+      slideSessionExpiry(session);
+
+      if (targetPeer.ws.readyState !== WebSocket.OPEN) return;
+      if (header.from === ws.peerId && header.type === 'relay_chunk') {
+        // Zero-copy fast path when sender already stamped matching peerId
+        targetPeer.ws.send(rawBuf, { binary: true });
+        return;
+      }
+      // Rewrite only the small JSON header to enforce authentic `from` while slicing raw payload
+      const stampedHeaderBuf = Buffer.from(
+        JSON.stringify({ ...header, type: 'relay_chunk', from: ws.peerId }),
+        'utf8'
+      );
+      if (stampedHeaderBuf.length > MAX_HD2_HEADER_BYTES) {
+        sendError(ws, 'BAD_REQUEST', 'Stamped HD2\\0 header exceeds max size');
+        return;
+      }
+      const out = Buffer.allocUnsafe(6 + stampedHeaderBuf.length + payloadLen);
+      HD2_MAGIC.copy(out, 0);
+      out.writeUInt16BE(stampedHeaderBuf.length, 4);
+      stampedHeaderBuf.copy(out, 6);
+      rawBuf.copy(out, 6 + stampedHeaderBuf.length, 6 + headerLen);
+      targetPeer.ws.send(out, { binary: true });
+    }
+
     ws.on('message', (raw, isBinary) => {
       if (isBinary) {
-        sendError(ws, 'BAD_REQUEST', 'Binary frames are not supported on signaling socket; use relay_chunk');
+        handleBinaryRelayFrame(raw);
         return;
       }
 

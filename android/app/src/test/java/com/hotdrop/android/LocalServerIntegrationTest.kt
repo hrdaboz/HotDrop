@@ -233,6 +233,82 @@ class LocalServerIntegrationTest {
             assertEquals(bigSize.toLong(), bigDest.length())
             assertTrue(bigPayload.contentEquals(bigDest.readBytes()))
 
+            // 5e. 32 MiB HTTP/1.1 Keep-Alive Upload & 32 MiB Download Throughput Benchmark
+            val benchTotal = 32 * 1024 * 1024
+            val benchChunkSize = 4 * 1024 * 1024 // 8 x 4 MiB chunks over single persistent Keep-Alive socket
+            val benchChunk = ByteArray(benchChunkSize) { (it * 17 + 3).toByte() }
+            val benchChunkCrc = crcHex(benchChunk)
+            val uploadStartNs = System.nanoTime()
+            Socket("127.0.0.1", port).use { kaSock ->
+                kaSock.tcpNoDelay = true
+                kaSock.sendBufferSize = 524_288
+                kaSock.receiveBufferSize = 524_288
+                val kaOut = java.io.BufferedOutputStream(kaSock.getOutputStream(), 262_144)
+                val kaIn = BufferedInputStream(kaSock.getInputStream(), 262_144)
+
+                var off = 0L
+                while (off < benchTotal) {
+                    val end = off + benchChunkSize - 1
+                    val reqHdr = buildString {
+                        append("POST /api/upload HTTP/1.1\r\n")
+                        append("Host: 127.0.0.1:$port\r\n")
+                        append("Connection: keep-alive\r\n")
+                        append("X-HotDrop-Session: ").append(engine.sessionId).append("\r\n")
+                        append("X-HotDrop-Token: ").append(engine.token).append("\r\n")
+                        append("X-Transfer-Id: tr_bench32\r\n")
+                        append("X-File-Id: f_bench32\r\n")
+                        append("X-File-Name: bench32.bin\r\n")
+                        append("X-File-Size: ").append(benchTotal).append("\r\n")
+                        append("Content-Range: bytes ").append(off).append("-").append(end).append("/").append(benchTotal).append("\r\n")
+                        append("X-Chunk-CRC32: ").append(benchChunkCrc).append("\r\n")
+                        append("Content-Length: ").append(benchChunkSize).append("\r\n\r\n")
+                    }
+                    kaOut.write(reqHdr.toByteArray(StandardCharsets.US_ASCII))
+                    kaOut.write(benchChunk)
+                    kaOut.flush()
+
+                    val (statusLine, hdrs, bodyBytes) = readHttpResponse(kaIn)
+                    assertTrue(statusLine.contains("200 OK"))
+                    assertEquals("keep-alive", hdrs["connection"]?.lowercase())
+                    val bodyObj = JsonMini.parseObject(String(bodyBytes, StandardCharsets.UTF_8))
+                    assertEquals(true, bodyObj["ok"])
+                    off += benchChunkSize
+                }
+            }
+            val uploadSec = (System.nanoTime() - uploadStartNs) / 1e9
+            val uploadMbps = (benchTotal / (1024.0 * 1024.0)) / uploadSec
+            val benchFile = File(File(receivedDir, "tr_bench32"), "bench32.bin")
+            assertTrue(benchFile.exists())
+            assertEquals(benchTotal.toLong(), benchFile.length())
+
+            // Register 32 MiB file for Keep-Alive Download benchmark
+            server.registerSharedFile(object : HotDropLocalServer.SharedFileSource {
+                override val fileId: String = "f_dl32"
+                override val name: String = "bench32.bin"
+                override val size: Long = benchTotal.toLong()
+                override val mimeType: String = "application/octet-stream"
+                override fun openStream(): InputStream = benchFile.inputStream()
+            })
+            val dlStartNs = System.nanoTime()
+            val dlConn = URI.create("http://127.0.0.1:$port/api/download/f_dl32?session=${engine.sessionId}&token=${engine.token}&transferId=tr_dl32")
+                .toURL().openConnection() as HttpURLConnection
+            assertEquals(200, dlConn.responseCode)
+            var dlTotal = 0L
+            val dlBuf = ByteArray(262_144)
+            dlConn.inputStream.use { inp ->
+                while (true) {
+                    val n = inp.read(dlBuf)
+                    if (n < 0) break
+                    dlTotal += n
+                }
+            }
+            val dlSec = (System.nanoTime() - dlStartNs) / 1e9
+            val dlMbps = (benchTotal / (1024.0 * 1024.0)) / dlSec
+            assertEquals(benchTotal.toLong(), dlTotal)
+            println(String.format(java.util.Locale.US, "BENCHMARK 32MiB Keep-Alive Upload: %.2f MB/s | Download: %.2f MB/s", uploadMbps, dlMbps))
+            assertTrue("Upload throughput too low: $uploadMbps MB/s", uploadMbps > 10.0)
+            assertTrue("Download throughput too low: $dlMbps MB/s", dlMbps > 10.0)
+
             // 6. Real WebSocket TCP handshake + hello + role_select + explicit accept + upload + complete
             Socket("127.0.0.1", port).use { wsSock ->
                 val out = wsSock.getOutputStream()
@@ -386,5 +462,36 @@ class LocalServerIntegrationTest {
             out.write(payload[i].toInt() xor (mask[i and 3].toInt() and 0xFF))
         }
         out.flush()
+    }
+
+    private fun readHttpResponse(inp: InputStream): Triple<String, Map<String, String>, ByteArray> {
+        val headerBuf = ByteArrayOutputStream()
+        var tail = 0
+        while (true) {
+            val b = inp.read()
+            if (b < 0) throw IllegalStateException("Unexpected EOF reading HTTP headers")
+            headerBuf.write(b)
+            tail = ((tail shl 8) or b) and 0xFFFFFFFF.toInt()
+            if (tail == 0x0D0A0D0A) break
+        }
+        val raw = String(headerBuf.toByteArray(), StandardCharsets.US_ASCII)
+        val lines = raw.split("\r\n").filter { it.isNotEmpty() }
+        val statusLine = lines.first()
+        val headers = LinkedHashMap<String, String>()
+        for (i in 1 until lines.size) {
+            val idx = lines[i].indexOf(':')
+            if (idx > 0) {
+                headers[lines[i].substring(0, idx).trim().lowercase()] = lines[i].substring(idx + 1).trim()
+            }
+        }
+        val len = headers["content-length"]?.toIntOrNull() ?: 0
+        val body = ByteArray(len)
+        var read = 0
+        while (read < len) {
+            val n = inp.read(body, read, len - read)
+            if (n < 0) break
+            read += n
+        }
+        return Triple(statusLine, headers, body)
     }
 }

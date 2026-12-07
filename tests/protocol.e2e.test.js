@@ -68,8 +68,20 @@ function connectClient(wsUrl) {
       }
     }
 
-    ws.on('message', (raw) => {
-      const msg = JSON.parse(raw.toString('utf8'));
+    ws.on('message', (raw, isBinary) => {
+      let msg;
+      if (isBinary) {
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        if (buf.length >= 6 && buf.subarray(0, 4).toString('ascii') === 'HD2\0') {
+          const headerLen = buf.readUInt16BE(4);
+          const header = JSON.parse(buf.toString('utf8', 6, 6 + headerLen));
+          msg = { ...header, _binary: true, payload: buf.subarray(6 + headerLen) };
+        } else {
+          msg = { type: '__raw_binary', payload: buf };
+        }
+      } else {
+        msg = JSON.parse(raw.toString('utf8'));
+      }
       const idx = waiters.findIndex((w) => w.pred(msg));
       if (idx !== -1) {
         const [w] = waiters.splice(idx, 1);
@@ -532,4 +544,76 @@ test('/api/ice-servers hides TURN secrets unauthenticated, validates tokens, and
   const hotdropTmpAfter = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('hotdrop')).length;
   assert.equal(hotdropTmpAfter, hotdropTmpBefore);
   assert.equal(fs.existsSync(path.join(__dirname, '..', 'signaling', 'uploads')), false);
+});
+
+test('Binary HD2\\0 WS relay: zero-copy fast path, anti-spoof header rewrite, and bounds checks', { timeout: 15000 }, async (t) => {
+  const srv = await startServer({ mode: 'internet' });
+  t.after(() => srv.close());
+
+  const { peerA, wA, peerB, wB, peerC } = await createAndJoinThreePeers(srv.wsUrl);
+  t.after(() => { peerA.terminate(); peerB.terminate(); peerC.terminate(); });
+
+  const encodeHd2 = (header, payload) => {
+    const hBuf = Buffer.from(JSON.stringify(header), 'utf8');
+    const out = Buffer.allocUnsafe(6 + hBuf.length + payload.length);
+    out.write('HD2\0', 0, 'ascii');
+    out.writeUInt16BE(hBuf.length, 4);
+    hBuf.copy(out, 6);
+    payload.copy(out, 6 + hBuf.length);
+    return out;
+  };
+
+  // 1) Spoofed `from` is rewritten to authentic sender peerId while payload remains intact
+  const payload1 = crypto.randomBytes(64 * 1024);
+  peerA.send(encodeHd2({
+    type: 'relay_chunk',
+    to: wB.peerId,
+    from: wA.peerId + '_spoof',
+    transferId: 'tr_bin_1',
+    fileId: 'f_bin',
+    chunkIndex: 0,
+    offset: 0,
+    crc32: crc32Hex(payload1),
+  }, payload1), { binary: true });
+
+  const recv1 = await peerB.nextMsg((m) => m._binary && m.transferId === 'tr_bin_1');
+  assert.equal(recv1.from, wA.peerId);
+  assert.equal(crc32Hex(recv1.payload), crc32Hex(payload1));
+  assert.equal(sha256Hex(recv1.payload), sha256Hex(payload1));
+
+  // 2) Authentic `from` uses zero-copy path and delivers exact bytes; peerC is never leaked the frame
+  const payload2 = crypto.randomBytes(128 * 1024);
+  peerA.send(encodeHd2({
+    type: 'relay_chunk',
+    to: wB.peerId,
+    from: wA.peerId,
+    transferId: 'tr_bin_2',
+    fileId: 'f_bin',
+    chunkIndex: 1,
+    offset: 64 * 1024,
+    crc32: crc32Hex(payload2),
+  }, payload2), { binary: true });
+
+  const recv2 = await peerB.nextMsg((m) => m._binary && m.transferId === 'tr_bin_2');
+  assert.equal(recv2.from, wA.peerId);
+  assert.equal(sha256Hex(recv2.payload), sha256Hex(payload2));
+  await assert.rejects(peerC.nextMsg((m) => m._binary, 100), /Timed out/);
+
+  // 3) Invalid magic and oversized binary payload (>512 KiB) are rejected cleanly
+  peerA.send(Buffer.from('BAD\0\x00\x02{}', 'binary'), { binary: true });
+  const badMagicErr = await peerA.nextMsg((m) => m.type === 'error');
+  assert.equal(badMagicErr.code, 'BAD_REQUEST');
+
+  const hugePayload = Buffer.alloc(600 * 1024);
+  peerA.send(encodeHd2({
+    type: 'relay_chunk',
+    to: wB.peerId,
+    from: wA.peerId,
+    transferId: 'tr_bin_big',
+    fileId: 'f_bin',
+    chunkIndex: 0,
+    offset: 0,
+  }, hugePayload), { binary: true });
+  const tooBigErr = await peerA.nextMsg((m) => m.type === 'error');
+  assert.equal(tooBigErr.code, 'PAYLOAD_TOO_LARGE');
 });

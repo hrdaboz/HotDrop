@@ -36,6 +36,13 @@ class InternetSignalingClient(
         )
         fun onRelayPeersChanged(peers: List<HotDropSessionEngine.PeerInfo>)
         fun onRelayMessage(fromPeerId: String, message: Map<String, Any?>)
+        fun onRelayBinaryChunk(
+            fromPeerId: String,
+            header: Map<String, Any?>,
+            frameData: ByteArray,
+            payloadOffset: Int,
+            payloadLength: Int
+        ) {}
         fun onRelayDisconnected(reason: String?)
     }
 
@@ -100,10 +107,15 @@ class InternetSignalingClient(
                 }
                 sock.connect(InetSocketAddress(host, port), 10_000)
                 sock.tcpNoDelay = true
+                try {
+                    sock.receiveBufferSize = 524_288
+                    sock.sendBufferSize = 524_288
+                } catch (_: Exception) {
+                }
                 socket = sock
 
-                val inp = BufferedInputStream(sock.getInputStream(), 65536)
-                val out = BufferedOutputStream(sock.getOutputStream(), 65536)
+                val inp = BufferedInputStream(sock.getInputStream(), 524_288)
+                val out = BufferedOutputStream(sock.getOutputStream(), 262_144)
                 output = out
 
                 val keyBytes = ByteArray(16)
@@ -145,13 +157,15 @@ class InternetSignalingClient(
                                 "webrtc" to false,
                                 "httpTransfer" to false,
                                 "relay" to true,
-                                "maxChunkSize" to 65536
+                                "binaryRelay" to true,
+                                "maxChunkSize" to 262144
                             )
                         )
                     )
                 )
 
-                val textBuf = ByteArrayOutputStream()
+                val fragBuf = ByteArrayOutputStream()
+                var fragOpcode = WebSocketCodec.OPCODE_TEXT
                 while (running.get() && !sock.isClosed) {
                     val frame = WebSocketCodec.readFrame(inp) ?: break
                     when (frame.opcode) {
@@ -163,15 +177,30 @@ class InternetSignalingClient(
                             if (frame.fin) {
                                 handleServerJson(frame.text())
                             } else {
-                                textBuf.reset()
-                                textBuf.write(frame.payload)
+                                fragOpcode = WebSocketCodec.OPCODE_TEXT
+                                fragBuf.reset()
+                                fragBuf.write(frame.payload)
+                            }
+                        }
+                        WebSocketCodec.OPCODE_BINARY -> {
+                            if (frame.fin) {
+                                handleServerBinary(frame.payload)
+                            } else {
+                                fragOpcode = WebSocketCodec.OPCODE_BINARY
+                                fragBuf.reset()
+                                fragBuf.write(frame.payload)
                             }
                         }
                         WebSocketCodec.OPCODE_CONTINUATION -> {
-                            textBuf.write(frame.payload)
+                            fragBuf.write(frame.payload)
                             if (frame.fin) {
-                                handleServerJson(String(textBuf.toByteArray(), StandardCharsets.UTF_8))
-                                textBuf.reset()
+                                val bytes = fragBuf.toByteArray()
+                                fragBuf.reset()
+                                if (fragOpcode == WebSocketCodec.OPCODE_BINARY) {
+                                    handleServerBinary(bytes)
+                                } else {
+                                    handleServerJson(String(bytes, StandardCharsets.UTF_8))
+                                }
                             }
                         }
                     }
@@ -201,6 +230,16 @@ class InternetSignalingClient(
 
     fun sendJson(json: String): Boolean {
         return sendFrame(WebSocketCodec.OPCODE_TEXT, json.toByteArray(StandardCharsets.UTF_8))
+    }
+
+    fun sendBinary(frameBytes: ByteArray): Boolean {
+        return sendFrame(WebSocketCodec.OPCODE_BINARY, frameBytes)
+    }
+
+    private fun handleServerBinary(frameData: ByteArray) {
+        val hd2 = WebSocketCodec.decodeHd2Frame(frameData) ?: return
+        val from = (hd2.header["from"] as? String) ?: return
+        listener?.onRelayBinaryChunk(from, hd2.header, frameData, hd2.payloadOffset, hd2.payloadLength)
     }
 
     private fun sendFrame(opcode: Int, payload: ByteArray): Boolean {

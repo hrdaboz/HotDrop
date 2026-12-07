@@ -63,6 +63,24 @@ class CoreProtocolTest {
         }
         val decoded = WebSocketCodec.readFrame(ByteArrayInputStream(maskedOut.toByteArray()))
         assertEquals("hello-hotdrop", decoded!!.text())
+
+        // HD2\0 binary frame encode/decode round-trip
+        val rawPayload = ByteArray(4096) { (it * 13 + 5).toByte() }
+        val hd2Bytes = WebSocketCodec.encodeHd2Frame(
+            linkedMapOf(
+                "type" to "relay_chunk",
+                "to" to "p_target",
+                "transferId" to "tr_bin",
+                "fileId" to "f_bin",
+                "chunkIndex" to 0,
+                "offset" to 0L
+            ),
+            rawPayload
+        )
+        val hd2Parsed = WebSocketCodec.decodeHd2Frame(hd2Bytes)!!
+        assertEquals("tr_bin", hd2Parsed.header["transferId"])
+        assertEquals(4096, hd2Parsed.payloadLength)
+        assertTrue(rawPayload.contentEquals(hd2Bytes.copyOfRange(hd2Parsed.payloadOffset, hd2Bytes.size)))
     }
 
     @Test
@@ -101,8 +119,12 @@ class CoreProtocolTest {
     private class FakeSink : HotDropSessionEngine.ClientSink {
         override val remoteAddress: String = "192.168.1.25"
         val messages = ArrayList<Map<String, Any?>>()
+        val binaryFrames = ArrayList<ByteArray>()
         override fun sendJson(json: String) {
             messages.add(JsonMini.parseObject(json))
+        }
+        override fun sendBinary(data: ByteArray) {
+            binaryFrames.add(data)
         }
         override fun closeConnection() {}
     }
@@ -386,6 +408,44 @@ class CoreProtocolTest {
             )
             assertTrue(relayCoord.acceptIncomingOffer(browserAId, "tr_rel_legacy"))
             assertEquals("relay", browserA.messages.last()["transport"])
+
+            // Binary HD2\0 chunk assembly directly into HostTransferCoordinator (no Base64)
+            val binPayload = "BinaryHD2RelayPayload!".toByteArray(StandardCharsets.UTF_8)
+            val binCrc = java.util.zip.CRC32().apply { update(binPayload) }.value.toString(16).padStart(8, '0')
+            coordinator.handleTargetedMessage(
+                browserAId,
+                "Browser A",
+                mapOf(
+                    "type" to "transfer_offer",
+                    "transferId" to "tr_hd2_in",
+                    "transport" to "relay",
+                    "files" to listOf(mapOf("fileId" to "f_hd2", "name" to "hd2.txt", "size" to binPayload.size))
+                )
+            )
+            assertTrue(coordinator.acceptIncomingOffer(browserAId, "tr_hd2_in"))
+            val hd2Frame = WebSocketCodec.encodeHd2Frame(
+                linkedMapOf(
+                    "type" to "relay_chunk",
+                    "to" to engine.hostPeerId,
+                    "transferId" to "tr_hd2_in",
+                    "fileId" to "f_hd2",
+                    "chunkIndex" to 0,
+                    "offset" to 0L,
+                    "crc32" to binCrc
+                ),
+                binPayload
+            )
+            val decoded = WebSocketCodec.decodeHd2Frame(hd2Frame)!!
+            coordinator.handleIncomingBinaryRelayChunk(
+                browserAId,
+                decoded.header,
+                hd2Frame,
+                decoded.payloadOffset,
+                decoded.payloadLength
+            )
+            val hd2Saved = File(File(received, "tr_hd2_in"), "hd2.txt")
+            assertTrue(hd2Saved.exists())
+            assertEquals("BinaryHD2RelayPayload!", hd2Saved.readText())
 
             // Outgoing transfer remote pause + resume with resumeOffsets
             val outItem = HostTransferCoordinator.TransferFileItem("f_out", "clip.mp4", 4096L, "video/mp4")

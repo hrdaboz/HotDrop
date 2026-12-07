@@ -71,6 +71,9 @@ class HostTransferCoordinator(
     private val transfersByKey = ConcurrentHashMap<String, TransferState>()
 
     @Volatile
+    private var lastProgressNotifyMs = 0L
+
+    @Volatile
     var listener: Listener? = null
 
     fun snapshotTransfers(): List<TransferState> {
@@ -446,7 +449,7 @@ class HostTransferCoordinator(
             }
             recomputeProgressLocked(tr, forceAllDone = false)
         }
-        notifyChanged()
+        notifyProgressThrottled()
     }
 
     fun onUploadFileCompleted(
@@ -510,7 +513,7 @@ class HostTransferCoordinator(
             }
             recomputeProgressLocked(tr, forceAllDone = false)
         }
-        notifyChanged()
+        notifyProgressThrottled()
     }
 
     fun updateExportedUri(transferId: String, fileId: String, uriString: String) {
@@ -531,40 +534,84 @@ class HostTransferCoordinator(
         notifyChanged()
     }
 
+    fun handleIncomingBinaryRelayChunk(
+        fromPeerId: String,
+        header: Map<String, Any?>,
+        frameData: ByteArray,
+        payloadOffset: Int,
+        payloadLength: Int
+    ) {
+        val rawTransferId = (header["transferId"] as? String)?.trim() ?: return
+        val safeTransferId = sanitizeId(rawTransferId)
+        writeRelayChunkBytes(
+            fromPeerId = fromPeerId,
+            rawTransferId = rawTransferId,
+            safeTransferId = safeTransferId,
+            header = header,
+            bytes = frameData,
+            offsetInBuf = payloadOffset,
+            length = payloadLength
+        )
+    }
+
     private fun handleIncomingRelayChunk(
         fromPeerId: String,
         rawTransferId: String,
         safeTransferId: String,
         message: Map<String, Any?>
     ) {
-        val tr = transfersByKey[transferKey(fromPeerId, rawTransferId)] ?: return
-        val fileId = (message["fileId"] as? String)?.trim() ?: return
-        val offset = (message["offset"] as? Number)?.toLong() ?: return
         val dataB64 = message["dataB64"] as? String ?: return
-        val expectedCrc = (message["crc32"] as? String)?.lowercase()
         val chunkBytes = try {
             Base64.getDecoder().decode(dataB64)
         } catch (_: Exception) {
             return
         }
+        writeRelayChunkBytes(
+            fromPeerId = fromPeerId,
+            rawTransferId = rawTransferId,
+            safeTransferId = safeTransferId,
+            header = message,
+            bytes = chunkBytes,
+            offsetInBuf = 0,
+            length = chunkBytes.size
+        )
+    }
+
+    private fun writeRelayChunkBytes(
+        fromPeerId: String,
+        rawTransferId: String,
+        safeTransferId: String,
+        header: Map<String, Any?>,
+        bytes: ByteArray,
+        offsetInBuf: Int,
+        length: Int
+    ) {
+        val tr = transfersByKey[transferKey(fromPeerId, rawTransferId)] ?: return
+        val fileId = (header["fileId"] as? String)?.trim() ?: return
+        val offset = (header["offset"] as? Number)?.toLong() ?: return
+        val expectedCrc = (header["crc32"] as? String)?.lowercase()
         if (!expectedCrc.isNullOrBlank()) {
             val crc = CRC32()
-            crc.update(chunkBytes)
+            crc.update(bytes, offsetInBuf, length)
             val actual = crc.value.toString(16).padStart(8, '0')
             if (actual != expectedCrc) return
         }
 
         val item = tr.files.firstOrNull { it.fileId == fileId } ?: return
-        if (offset < 0L || offset + chunkBytes.size > item.size) return
+        if (offset < 0L || offset + length > item.size) return
 
         val partFile = File(File(stagingDir, safeTransferId), "${sanitizeId(fileId)}.part")
         partFile.parentFile?.mkdirs()
-        RandomAccessFile(partFile, "rw").use { raf ->
-            raf.seek(offset)
-            raf.write(chunkBytes)
+        if (length > 0 || !partFile.exists()) {
+            RandomAccessFile(partFile, "rw").use { raf ->
+                if (length > 0) {
+                    raf.seek(offset)
+                    raf.write(bytes, offsetInBuf, length)
+                }
+            }
         }
 
-        val nextOffset = maxOf(partFile.length(), offset + chunkBytes.size)
+        val nextOffset = maxOf(partFile.length(), offset + length)
         onUploadChunkProgress(rawTransferId, fileId, nextOffset)
         sendTargetedMessage(
             fromPeerId,
@@ -654,7 +701,15 @@ class HostTransferCoordinator(
         return cleaned.ifBlank { "item" }.take(64)
     }
 
+    private fun notifyProgressThrottled() {
+        val now = clockMs()
+        if (now - lastProgressNotifyMs < 250L) return
+        lastProgressNotifyMs = now
+        notifyChanged()
+    }
+
     private fun notifyChanged() {
+        lastProgressNotifyMs = clockMs()
         listener?.onTransfersChanged(snapshotTransfers())
     }
 }

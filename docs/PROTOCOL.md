@@ -252,8 +252,32 @@ All transfer messages MUST include `to` (target `peerId`) and `transferId` (clie
 ```
 Server stamps `from: ws.peerId` and delivers only to `to`.
 
-### 4.6 `relay_chunk` (Fallback Encrypted / Tunneled Relay)
+### 4.6 `relay_chunk` (Fallback Encrypted / Tunneled Relay — JSON or Binary `HD2\0`)
 Used when WebRTC ICE fails on restrictive internet networks.
+
+**Preferred Binary WebSocket Framing (`HD2\0`)** (zero Base64 overhead, `perMessageDeflate: false`):
+- Bytes `0..3`: Magic `"HD2\0"` (`0x48 0x44 0x32 0x00`)
+- Bytes `4..5`: `uint16` big-endian `headerLen` (`1..4096`)
+- Bytes `6 .. 6+headerLen-1`: UTF-8 JSON header:
+```json
+{
+  "type": "relay_chunk",
+  "to": "p_target",
+  "from": "p_sender",
+  "transferId": "tr_a1b2c3d4e5f6",
+  "fileId": "f_01",
+  "chunkIndex": 0,
+  "offset": 0,
+  "totalChunks": 64,
+  "crc32": "8f3a19c0",
+  "encrypted": false,
+  "iv": "optional-base64url-12bytes"
+}
+```
+- Bytes `6+headerLen .. end`: Raw binary chunk payload (max `512 KiB` per frame).
+- **Zero-copy server fast path**: When `header.from` already equals the authenticated `ws.peerId`, the signaling server forwards the binary buffer directly without re-serializing; if `from` is missing or spoofed, the server rewrites only the JSON header with `from = ws.peerId` while slicing the raw payload.
+
+**Legacy / Compatibility JSON Text Framing**:
 ```json
 {
   "type": "relay_chunk",
@@ -269,7 +293,7 @@ Used when WebRTC ICE fails on restrictive internet networks.
   "dataB64": "..."
 }
 ```
-- Server limits `relay_chunk` payload size (max `384 KiB` JSON message / `256 KiB` decoded chunk), validates `transferId`, `fileId`, non-negative integer `chunkIndex` and `offset`, and enforces `ws.bufferedAmount` backpressure (`RATE_LIMITED` error when target buffer exceeds threshold).
+- Server limits `relay_chunk` payload size (max `512 KiB` binary payload / `360 KiB` `dataB64` JSON), validates `transferId`, `fileId`, non-negative integer `chunkIndex` and `offset`, and enforces `ws.bufferedAmount` backpressure (`RATE_LIMITED` error when target buffer exceeds threshold).
 - **Zero permanent disk storage**: `signaling/server.js` relays chunks purely in memory over WebSocket and never writes user file contents to disk.
 - Receiver may acknowledge progress via `relay_ack`:
 ```json
@@ -378,12 +402,13 @@ Streams host-shared files directly from Android `ContentResolver` / `FileInputSt
 - Every sender and receiver MUST key active transfer state by `(peerId, transferId)` (and within each transfer, by `fileId`).
 - Concurrent incoming files from multiple peers (or multiple files from one peer) are assembled independently without crosstalk.
 
-### 6.2 Binary Frame Envelope (WebRTC `RTCDataChannel`)
-To multiplex multiple concurrent transfers over a single `RTCDataChannel` without interleaving bugs:
+### 6.2 Binary Frame Envelope (WebRTC `RTCDataChannel` & Binary WebSocket Relay)
+To multiplex multiple concurrent transfers over a single `RTCDataChannel` or WebSocket relay without Base64 overhead or interleaving bugs (`perMessageDeflate: false` on WS):
 - Bytes `0..3`: Magic `"HD2\0"` (`0x48 0x44 0x32 0x00`)
 - Bytes `4..5`: `uint16` big-endian `headerLen`
 - Bytes `6 .. 6+headerLen-1`: UTF-8 JSON header:
-  `{"transferId":"tr_...","fileId":"f_01","chunkIndex":0,"offset":0,"crc32":"8f3a19c0"}`
+  - WebRTC DataChannel: `{"transferId":"tr_...","fileId":"f_01","chunkIndex":0,"offset":0,"crc32":"8f3a19c0"}`
+  - WebSocket Relay: includes `"type":"relay_chunk","to":"p_target","from":"p_sender"` alongside the transfer fields above
 - Bytes `6+headerLen .. end`: Raw binary chunk payload
 
 ### 6.3 Streaming & Backpressure

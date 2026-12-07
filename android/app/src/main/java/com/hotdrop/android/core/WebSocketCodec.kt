@@ -8,11 +8,12 @@ import java.security.MessageDigest
 import java.util.Base64
 
 /**
- * Pure-Kotlin RFC 6455 WebSocket handshake & frame codec.
+ * Pure-Kotlin RFC 6455 WebSocket handshake, frame codec, and `HD2\0` binary relay envelope codec.
  */
 object WebSocketCodec {
 
     private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+    private val HD2_MAGIC = byteArrayOf(0x48, 0x44, 0x32, 0x00) // "HD2\0"
 
     const val OPCODE_CONTINUATION = 0x0
     const val OPCODE_TEXT = 0x1
@@ -29,13 +30,63 @@ object WebSocketCodec {
         fun text(): String = String(payload, StandardCharsets.UTF_8)
     }
 
+    data class Hd2Frame(
+        val header: Map<String, Any?>,
+        val payloadOffset: Int,
+        val payloadLength: Int
+    )
+
+    fun isHd2Frame(data: ByteArray): Boolean {
+        return data.size >= 6 &&
+            data[0] == HD2_MAGIC[0] &&
+            data[1] == HD2_MAGIC[1] &&
+            data[2] == HD2_MAGIC[2] &&
+            data[3] == HD2_MAGIC[3]
+    }
+
+    fun encodeHd2Frame(
+        header: Map<String, Any?>,
+        payload: ByteArray,
+        offset: Int = 0,
+        length: Int = payload.size
+    ): ByteArray {
+        val headerBytes = JsonMini.stringify(header).toByteArray(StandardCharsets.UTF_8)
+        val hLen = headerBytes.size
+        require(hLen <= 65535) { "HD2 header too large: $hLen" }
+        val out = ByteArray(6 + hLen + length)
+        out[0] = HD2_MAGIC[0]
+        out[1] = HD2_MAGIC[1]
+        out[2] = HD2_MAGIC[2]
+        out[3] = HD2_MAGIC[3]
+        out[4] = ((hLen ushr 8) and 0xFF).toByte()
+        out[5] = (hLen and 0xFF).toByte()
+        System.arraycopy(headerBytes, 0, out, 6, hLen)
+        if (length > 0) {
+            System.arraycopy(payload, offset, out, 6 + hLen, length)
+        }
+        return out
+    }
+
+    fun decodeHd2Frame(data: ByteArray): Hd2Frame? {
+        if (!isHd2Frame(data)) return null
+        val hLen = ((data[4].toInt() and 0xFF) shl 8) or (data[5].toInt() and 0xFF)
+        if (6 + hLen > data.size) return null
+        val headerStr = String(data, 6, hLen, StandardCharsets.UTF_8)
+        val header = try {
+            JsonMini.parseObject(headerStr)
+        } catch (_: Exception) {
+            return null
+        }
+        return Hd2Frame(header, 6 + hLen, data.size - (6 + hLen))
+    }
+
     fun computeAcceptKey(secWebSocketKey: String): String {
         val digest = MessageDigest.getInstance("SHA-1")
             .digest((secWebSocketKey.trim() + WS_GUID).toByteArray(StandardCharsets.UTF_8))
         return Base64.getEncoder().encodeToString(digest)
     }
 
-    fun readFrame(input: InputStream, maxPayloadBytes: Int = 2 * 1024 * 1024): Frame? {
+    fun readFrame(input: InputStream, maxPayloadBytes: Int = 8 * 1024 * 1024): Frame? {
         val b1 = input.read()
         if (b1 < 0) return null
         val b2 = input.read()
@@ -77,8 +128,13 @@ object WebSocketCodec {
         }
 
         if (maskKey != null) {
+            val m0 = maskKey[0].toInt() and 0xFF
+            val m1 = maskKey[1].toInt() and 0xFF
+            val m2 = maskKey[2].toInt() and 0xFF
+            val m3 = maskKey[3].toInt() and 0xFF
+            val masks = intArrayOf(m0, m1, m2, m3)
             for (i in payload.indices) {
-                payload[i] = (payload[i].toInt() xor (maskKey[i and 3].toInt() and 0xFF)).toByte()
+                payload[i] = (payload[i].toInt() xor masks[i and 3]).toByte()
             }
         }
         return Frame(fin, opcode, payload)
@@ -138,9 +194,14 @@ object WebSocketCodec {
         }
         output.write(maskKey, 0, 4)
         if (len > 0) {
+            val m0 = maskKey[0].toInt() and 0xFF
+            val m1 = maskKey[1].toInt() and 0xFF
+            val m2 = maskKey[2].toInt() and 0xFF
+            val m3 = maskKey[3].toInt() and 0xFF
+            val masks = intArrayOf(m0, m1, m2, m3)
             val masked = ByteArray(len)
             for (i in 0 until len) {
-                masked[i] = (payload[i].toInt() xor (maskKey[i and 3].toInt() and 0xFF)).toByte()
+                masked[i] = (payload[i].toInt() xor masks[i and 3]).toByte()
             }
             output.write(masked)
         }

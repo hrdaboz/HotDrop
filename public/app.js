@@ -12,11 +12,14 @@
   const { renderSvg } = global.HotDropQR;
 
   const CHUNK_SIZE = 64 * 1024; // 64 KiB baseline WebRTC
-  const HTTP_MIN_CHUNK = 256 * 1024; // 256 KiB
-  const HTTP_MAX_CHUNK = 2 * 1024 * 1024; // 2 MiB
-  const RELAY_MAX_CHUNK = 192 * 1024; // 192 KiB (under 256 KiB server limit)
+  const WEBRTC_CHUNK_DEFAULT = 256 * 1024; // 256 KiB baseline (clamped to sctp.maxMessageSize)
+  const HTTP_MIN_CHUNK = 1024 * 1024; // 1 MiB start for fast HTTP LAN
+  const HTTP_MAX_CHUNK = 8 * 1024 * 1024; // 8 MiB ramp ceiling for HTTP LAN
+  const RELAY_BINARY_CHUNK = 256 * 1024; // 256 KiB binary HD2\0 WS relay chunk
+  const RELAY_JSON_MAX_CHUNK = 192 * 1024; // 192 KiB legacy JSON relay cap
   const HD2_MAGIC = [0x48, 0x44, 0x32, 0x00]; // "HD2\0"
   const ORBITAL_CIRCUMFERENCE = 301.59; // 2 * PI * 48
+  const DOM_THROTTLE_MS = 120;
   const OPFS_SUPPORTED = Boolean(
     global.isSecureContext &&
     global.navigator &&
@@ -24,21 +27,48 @@
     typeof global.navigator.storage.getDirectory === 'function'
   );
 
-  // ── Pure-JS IEEE 802.3 CRC32 (works on non-HTTPS HTTP LAN) ──
-  const CRC_TABLE = (() => {
-    const tbl = new Uint32Array(256);
+  // ── Slice-by-8 Pure-JS IEEE 802.3 CRC32 (works on non-HTTPS HTTP LAN) ──
+  const CRC_TABLES = (() => {
+    const t0 = new Uint32Array(256);
     for (let i = 0; i < 256; i++) {
       let c = i;
       for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
-      tbl[i] = c >>> 0;
+      t0[i] = c >>> 0;
     }
-    return tbl;
+    const tables = [t0];
+    for (let t = 1; t < 8; t++) {
+      const prev = tables[t - 1];
+      const cur = new Uint32Array(256);
+      for (let i = 0; i < 256; i++) {
+        cur[i] = (prev[i] >>> 8) ^ t0[prev[i] & 0xff];
+      }
+      tables.push(cur);
+    }
+    return tables;
   })();
 
   function crc32Hex(u8) {
     let crc = 0xffffffff;
-    for (let i = 0; i < u8.length; i++) {
-      crc = CRC_TABLE[(crc ^ u8[i]) & 0xff] ^ (crc >>> 8);
+    let i = 0;
+    const len = u8.length;
+    const [t0, t1, t2, t3, t4, t5, t6, t7] = CRC_TABLES;
+    while (i + 8 <= len) {
+      const lo = (u8[i] | (u8[i + 1] << 8) | (u8[i + 2] << 16) | (u8[i + 3] << 24)) ^ crc;
+      const hi = u8[i + 4] | (u8[i + 5] << 8) | (u8[i + 6] << 16) | (u8[i + 7] << 24);
+      crc = (
+        t7[lo & 0xff] ^
+        t6[(lo >>> 8) & 0xff] ^
+        t5[(lo >>> 16) & 0xff] ^
+        t4[(lo >>> 24) & 0xff] ^
+        t3[hi & 0xff] ^
+        t2[(hi >>> 8) & 0xff] ^
+        t1[(hi >>> 16) & 0xff] ^
+        t0[(hi >>> 24) & 0xff]
+      ) >>> 0;
+      i += 8;
+    }
+    while (i < len) {
+      crc = t0[(crc ^ u8[i++]) & 0xff] ^ (crc >>> 8);
     }
     return ((crc ^ 0xffffffff) >>> 0).toString(16).padStart(8, '0');
   }
@@ -388,6 +418,7 @@
     setConnBadge('badgeConnecting', 'connecting');
 
     const ws = new WebSocket(WS_URL);
+    ws.binaryType = 'arraybuffer';
     state.ws = ws;
 
     ws.onopen = () => {
@@ -406,13 +437,22 @@
           webrtc: typeof RTCPeerConnection !== 'undefined',
           httpTransfer: true,
           relay: true,
-          maxChunkSize: CHUNK_SIZE
+          binaryRelay: true,
+          maxChunkSize: WEBRTC_CHUNK_DEFAULT
         }
       });
       startPingLoop();
     };
 
     ws.onmessage = ev => {
+      if (ev.data instanceof ArrayBuffer) {
+        handleBinaryWsRelayFrame(ev.data);
+        return;
+      }
+      if (typeof Blob !== 'undefined' && ev.data instanceof Blob) {
+        ev.data.arrayBuffer().then(buf => handleBinaryWsRelayFrame(buf)).catch(() => {});
+        return;
+      }
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       handleServerMessage(msg);
@@ -640,6 +680,15 @@
         handleRelayChunk(msg);
         break;
       }
+
+      case 'relay_ack': {
+        const tr = getTransfer(msg.from, msg.transferId);
+        if (tr && tr.relayAckedOffsets && msg.fileId && typeof msg.ackedOffset === 'number') {
+          const prev = tr.relayAckedOffsets.get(msg.fileId) || 0;
+          if (msg.ackedOffset > prev) tr.relayAckedOffsets.set(msg.fileId, msg.ackedOffset);
+        }
+        break;
+      }
     }
   }
 
@@ -680,7 +729,7 @@
 
   function attachDataChannel(entry, dc, peerId) {
     dc.binaryType = 'arraybuffer';
-    dc.bufferedAmountLowThreshold = 262144;
+    dc.bufferedAmountLowThreshold = 524288; // 512 KiB
     entry.dc = dc;
     dc.onmessage = ev => {
       if (ev.data instanceof ArrayBuffer) {
@@ -783,7 +832,9 @@
       } else {
         transport = 'webrtc';
       }
-      const initialChunk = transport === 'http' ? HTTP_MIN_CHUNK : CHUNK_SIZE;
+      const initialChunk = transport === 'http'
+        ? HTTP_MIN_CHUNK
+        : (transport === 'relay' ? RELAY_BINARY_CHUNK : WEBRTC_CHUNK_DEFAULT);
       const thumbUrls = new Map();
 
       const fileEntries = files.map((file, idx) => {
@@ -825,6 +876,7 @@
         currentChunkSize: initialChunk,
         thumbUrls,
         sentOffsets: new Map(),
+        relayAckedOffsets: new Map(),
         completedFiles: new Set(),
         chunksByFile: new Map()
       };
@@ -988,15 +1040,16 @@
     await pumpOutgoingTransfer(tr, msg.resumeOffsets || {});
   }
 
-  function updateTransferTelemetry(tr) {
+  function updateTransferTelemetry(tr, forceDom) {
     const now = Date.now();
     if (!tr.startedAt) {
       tr.startedAt = now;
       tr.lastSampleAt = now;
       tr.lastSampleBytes = tr.transferredBytes;
+      tr.lastDomUpdateAt = 0;
     }
     const elapsedMs = now - (tr.lastSampleAt || tr.startedAt);
-    if (elapsedMs >= 250 || tr.transferredBytes >= tr.totalBytes) {
+    if (elapsedMs >= 200 || tr.transferredBytes >= tr.totalBytes) {
       const totalElapsed = Math.max(0.05, (now - tr.startedAt) / 1000);
       const avgSpeed = tr.transferredBytes / totalElapsed;
       const winSpeed = elapsedMs > 0 ? ((tr.transferredBytes - (tr.lastSampleBytes || 0)) / (elapsedMs / 1000)) : avgSpeed;
@@ -1006,8 +1059,24 @@
       tr.lastSampleAt = now;
       tr.lastSampleBytes = tr.transferredBytes;
     }
-    updateTransferProgressDom(tr);
-    if (tr.direction === 'incoming') updateReceiveHero();
+
+    const isDone = tr.totalBytes > 0 && tr.transferredBytes >= tr.totalBytes;
+    if (forceDom || isDone || now - (tr.lastDomUpdateAt || 0) >= DOM_THROTTLE_MS) {
+      tr.lastDomUpdateAt = now;
+      if (!tr._rafPending) {
+        tr._rafPending = true;
+        const flush = () => {
+          tr._rafPending = false;
+          updateTransferProgressDom(tr);
+          if (tr.direction === 'incoming') updateReceiveHero();
+        };
+        if (typeof global.requestAnimationFrame === 'function') {
+          global.requestAnimationFrame(flush);
+        } else {
+          flush();
+        }
+      }
+    }
   }
 
   function recomputeOutgoingBytes(tr) {
@@ -1017,16 +1086,16 @@
     }
     tr.transferredBytes = sum;
     tr.progressPct = tr.totalBytes > 0 ? Math.min(100, Math.round((sum / tr.totalBytes) * 100)) : 100;
-    updateTransferTelemetry(tr);
+    updateTransferTelemetry(tr, false);
   }
 
   function adaptChunkSize(currentSize, chunkBytes, durationMs, minSize, maxSize) {
     if (durationMs <= 0) return currentSize;
     const throughput = (chunkBytes / durationMs) * 1000;
-    if (durationMs < 140 && throughput > 2 * 1024 * 1024 && currentSize < maxSize) {
+    if ((durationMs < 550 && throughput > 2 * 1024 * 1024 || durationMs < 180) && currentSize < maxSize) {
       return Math.min(maxSize, currentSize * 2);
     }
-    if (durationMs > 900 && currentSize > minSize) {
+    if (durationMs > 2500 && currentSize > minSize) {
       return Math.max(minSize, Math.floor(currentSize / 2));
     }
     return currentSize;
@@ -1041,7 +1110,7 @@
         dc = await ensureDataChannel(tr.peerId);
         if (!dc) {
           tr.transport = 'relay';
-          tr.currentChunkSize = Math.min(RELAY_MAX_CHUNK, Math.max(CHUNK_SIZE, tr.currentChunkSize));
+          tr.currentChunkSize = RELAY_BINARY_CHUNK;
           state.connectionMethod = 'internet-relay';
           updateSessionChrome();
           renderTransferCard(tr);
@@ -1112,12 +1181,14 @@
     let offset = startOffset;
     let chunkSize = Math.min(HTTP_MAX_CHUNK, Math.max(HTTP_MIN_CHUNK, tr.currentChunkSize || HTTP_MIN_CHUNK));
     let retries = 0;
+
     while (offset < file.size || (file.size === 0 && offset === 0)) {
       if (tr.cancelled || tr.paused) return;
       const t0 = performance.now();
       const end = Math.min(file.size, offset + chunkSize);
       const slice = file.slice(offset, end);
-      const buf = new Uint8Array(await slice.arrayBuffer());
+      const chunkLen = slice.size;
+
       const headers = {
         'X-HotDrop-Session': state.sessionId,
         'X-HotDrop-Token': state.token || '',
@@ -1126,7 +1197,6 @@
         'X-File-Name': encodeURIComponent(file.name),
         'X-File-Size': String(file.size),
         'X-Chunk-Offset': String(offset),
-        'X-Chunk-CRC32': crc32Hex(buf),
         'Content-Type': 'application/octet-stream'
       };
       if (file.size > 0) {
@@ -1134,7 +1204,8 @@
       }
       let res = null;
       try {
-        res = await fetch(`${HTTP_BASE}/api/upload`, { method: 'POST', headers, body: buf });
+        // Stream Blob slice natively without reading into JS ArrayBuffer heap
+        res = await fetch(`${HTTP_BASE}/api/upload`, { method: 'POST', headers, body: slice });
       } catch (_) {
         res = null;
       }
@@ -1159,7 +1230,7 @@
       }
       retries = 0;
       const dt = performance.now() - t0;
-      chunkSize = adaptChunkSize(chunkSize, buf.byteLength, dt, HTTP_MIN_CHUNK, HTTP_MAX_CHUNK);
+      chunkSize = adaptChunkSize(chunkSize, chunkLen, dt, HTTP_MIN_CHUNK, HTTP_MAX_CHUNK);
       tr.currentChunkSize = chunkSize;
       offset = end;
       if (tr.sentOffsets) tr.sentOffsets.set(fMeta.fileId, offset);
@@ -1176,15 +1247,16 @@
     const sctpMax = (rtcEntry && rtcEntry.pc && rtcEntry.pc.sctp && rtcEntry.pc.sctp.maxMessageSize)
       ? rtcEntry.pc.sctp.maxMessageSize
       : 65536;
-    const maxWebRtcChunk = Math.max(16384, Math.min(240 * 1024, sctpMax - 1024));
-    let chunkSize = Math.min(maxWebRtcChunk, Math.max(CHUNK_SIZE, tr.currentChunkSize || CHUNK_SIZE));
+    const maxWebRtcChunk = Math.max(16384, Math.min(250 * 1024, sctpMax - 1024));
+    let chunkSize = Math.min(maxWebRtcChunk, Math.max(CHUNK_SIZE, tr.currentChunkSize || WEBRTC_CHUNK_DEFAULT));
     const enc = new TextEncoder();
+    const highWater = 2 * 1024 * 1024; // 2 MiB
 
     while (offset < file.size || (file.size === 0 && offset === 0)) {
       if (tr.cancelled || tr.paused) return;
-      if (dc.bufferedAmount > 1048576) {
+      if (dc.bufferedAmount > highWater) {
         await new Promise(resolve => {
-          const fallback = setTimeout(resolve, 100);
+          const fallback = setTimeout(resolve, 60);
           dc.addEventListener('bufferedamountlow', () => { clearTimeout(fallback); resolve(); }, { once: true });
         });
       }
@@ -1221,36 +1293,78 @@
   }
 
   async function streamFileRelay(tr, fMeta, file, startOffset) {
+    const targetPeer = state.peers.get(tr.peerId);
+    const peerCaps = (targetPeer && targetPeer.capabilities) || {};
+    const useBinaryRelay = peerCaps.binaryRelay !== false;
+
     let offset = startOffset;
-    let chunkIndex = Math.floor(startOffset / CHUNK_SIZE);
-    let chunkSize = Math.min(RELAY_MAX_CHUNK, Math.max(CHUNK_SIZE, tr.currentChunkSize || CHUNK_SIZE));
+    const maxChunk = useBinaryRelay ? RELAY_BINARY_CHUNK : RELAY_JSON_MAX_CHUNK;
+    let chunkIndex = Math.floor(startOffset / maxChunk);
+    let chunkSize = maxChunk;
+    const enc = new TextEncoder();
+    const maxWsBuffered = 2 * 1024 * 1024; // 2 MiB
+    const maxInflightBytes = 4 * 1024 * 1024; // 4 MiB sliding window
+
     while (offset < file.size || (file.size === 0 && offset === 0)) {
       if (tr.cancelled || tr.paused) return;
-      while (state.ws && state.ws.bufferedAmount > 524288) {
-        await new Promise(r => setTimeout(r, 25));
+      if (state.ws && state.ws.bufferedAmount > maxWsBuffered) {
+        while (state.ws && state.ws.readyState === WebSocket.OPEN && state.ws.bufferedAmount > maxWsBuffered) {
+          await new Promise(r => setTimeout(r, 15));
+        }
+      }
+      if (useBinaryRelay && tr.relayAckedOffsets && tr.relayAckedOffsets.has(fMeta.fileId)) {
+        const acked = tr.relayAckedOffsets.get(fMeta.fileId) || 0;
+        if (offset - acked > maxInflightBytes) {
+          await new Promise(r => setTimeout(r, 20));
+        }
       }
       if (tr.cancelled || tr.paused) return;
+
       const t0 = performance.now();
       const end = Math.min(file.size, offset + chunkSize);
       const payload = new Uint8Array(await file.slice(offset, end).arrayBuffer());
-      let bin = '';
-      for (let i = 0; i < payload.length; i++) bin += String.fromCharCode(payload[i]);
+      const crcHex = crc32Hex(payload);
 
-      wsSend({
-        type: 'relay_chunk',
-        to: tr.peerId,
-        transferId: tr.transferId,
-        fileId: fMeta.fileId,
-        chunkIndex,
-        offset,
-        totalChunks: fMeta.totalChunks,
-        crc32: crc32Hex(payload),
-        encrypted: false,
-        dataB64: btoa(bin)
-      });
+      if (useBinaryRelay && state.ws && state.ws.readyState === WebSocket.OPEN) {
+        const headerObj = {
+          type: 'relay_chunk',
+          to: tr.peerId,
+          transferId: tr.transferId,
+          fileId: fMeta.fileId,
+          chunkIndex,
+          offset,
+          totalChunks: Math.max(1, Math.ceil(file.size / chunkSize)),
+          crc32: crcHex,
+          encrypted: false
+        };
+        if (state.myPeerId) headerObj.from = state.myPeerId;
+        const headerJson = enc.encode(JSON.stringify(headerObj));
+        const frame = new Uint8Array(6 + headerJson.byteLength + payload.byteLength);
+        frame.set(HD2_MAGIC, 0);
+        frame[4] = (headerJson.byteLength >> 8) & 0xff;
+        frame[5] = headerJson.byteLength & 0xff;
+        frame.set(headerJson, 6);
+        frame.set(payload, 6 + headerJson.byteLength);
+        state.ws.send(frame.buffer);
+      } else {
+        let bin = '';
+        for (let i = 0; i < payload.length; i++) bin += String.fromCharCode(payload[i]);
+        wsSend({
+          type: 'relay_chunk',
+          to: tr.peerId,
+          transferId: tr.transferId,
+          fileId: fMeta.fileId,
+          chunkIndex,
+          offset,
+          totalChunks: fMeta.totalChunks,
+          crc32: crcHex,
+          encrypted: false,
+          dataB64: btoa(bin)
+        });
+      }
 
       const dt = performance.now() - t0;
-      chunkSize = adaptChunkSize(chunkSize, payload.byteLength, dt, CHUNK_SIZE, RELAY_MAX_CHUNK);
+      chunkSize = adaptChunkSize(chunkSize, payload.byteLength, dt, CHUNK_SIZE, maxChunk);
       tr.currentChunkSize = chunkSize;
       offset = end;
       chunkIndex++;
@@ -1261,17 +1375,48 @@
     if (tr.completedFiles) tr.completedFiles.add(fMeta.fileId);
   }
 
-  function handleBinaryHd2Frame(peerId, arrayBuffer) {
+  function parseHd2Envelope(arrayBuffer) {
     const view = new Uint8Array(arrayBuffer);
-    if (view.length < 6) return;
-    if (view[0] !== 0x48 || view[1] !== 0x44 || view[2] !== 0x32 || view[3] !== 0x00) return;
+    if (view.length < 6) return null;
+    if (view[0] !== 0x48 || view[1] !== 0x44 || view[2] !== 0x32 || view[3] !== 0x00) return null;
     const headerLen = (view[4] << 8) | view[5];
-    if (6 + headerLen > view.length) return;
+    if (headerLen <= 0 || 6 + headerLen > view.length) return null;
     const headerStr = new TextDecoder().decode(view.subarray(6, 6 + headerLen));
     let header;
-    try { header = JSON.parse(headerStr); } catch { return; }
-    const payload = view.slice(6 + headerLen);
+    try { header = JSON.parse(headerStr); } catch { return null; }
+    return { header, payload: view.slice(6 + headerLen) };
+  }
+
+  function handleBinaryHd2Frame(peerId, arrayBuffer) {
+    const parsed = parseHd2Envelope(arrayBuffer);
+    if (!parsed) return;
+    const { header, payload } = parsed;
     appendIncomingChunk(peerId, header.transferId, header.fileId, payload, header.crc32, header.offset);
+  }
+
+  function handleBinaryWsRelayFrame(arrayBuffer) {
+    const parsed = parseHd2Envelope(arrayBuffer);
+    if (!parsed) return;
+    const { header, payload } = parsed;
+    if (header.type && header.type !== 'relay_chunk') return;
+    const fromPeerId = header.from;
+    if (!fromPeerId) return;
+    const tr = getTransfer(fromPeerId, header.transferId);
+    if (tr && tr.transport !== 'relay') {
+      tr.transport = 'relay';
+      state.connectionMethod = 'internet-relay';
+      updateSessionChrome();
+    }
+    const nextBytes = appendIncomingChunk(fromPeerId, header.transferId, header.fileId, payload, header.crc32, header.offset);
+    if (typeof nextBytes === 'number' && typeof header.chunkIndex === 'number' && (header.chunkIndex % 8 === 7)) {
+      wsSend({
+        type: 'relay_ack',
+        to: fromPeerId,
+        transferId: header.transferId,
+        fileId: header.fileId,
+        ackedOffset: nextBytes
+      });
+    }
   }
 
   function handleRelayChunk(msg) {
@@ -1349,7 +1494,7 @@
     for (const v of tr.receivedBytesByFile.values()) receivedSum += v;
     tr.transferredBytes = receivedSum;
     tr.progressPct = tr.totalBytes > 0 ? Math.min(100, Math.round((receivedSum / tr.totalBytes) * 100)) : 100;
-    updateTransferTelemetry(tr);
+    updateTransferTelemetry(tr, false);
 
     const fMeta = tr.files.find(f => f.fileId === fileId);
     if (fMeta && nextFileBytes >= (fMeta.size || 0)) {
@@ -1394,6 +1539,7 @@
         finalizeFile();
       }
     }
+    return nextFileBytes;
   }
 
   // ── Orbital Receive Hero Sync ──

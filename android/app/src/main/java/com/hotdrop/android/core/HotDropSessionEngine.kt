@@ -84,6 +84,7 @@ class HotDropSessionEngine(
     interface ClientSink {
         val remoteAddress: String
         fun sendJson(json: String)
+        fun sendBinary(data: ByteArray) {}
         fun closeConnection()
     }
 
@@ -91,6 +92,13 @@ class HotDropSessionEngine(
         fun onPeersChanged(peers: List<PeerInfo>) {}
         fun onSessionChanged(snapshot: SessionSnapshot) {}
         fun onHostTargetedMessage(fromPeerId: String, message: Map<String, Any?>) {}
+        fun onHostBinaryRelayChunk(
+            fromPeerId: String,
+            header: Map<String, Any?>,
+            frameData: ByteArray,
+            payloadOffset: Int,
+            payloadLength: Int
+        ) {}
     }
 
     data class SessionSnapshot(
@@ -441,6 +449,84 @@ class HotDropSessionEngine(
             else -> {
                 sendError(sink, "BAD_REQUEST", "Unknown message type: $type")
             }
+        }
+    }
+
+    fun handleClientBinaryMessage(senderPeerId: String, frameData: ByteArray) {
+        val sink = clientSinks[senderPeerId] ?: return
+        val hd2 = WebSocketCodec.decodeHd2Frame(frameData) ?: run {
+            sendError(sink, "BAD_REQUEST", "Invalid binary HD2 frame")
+            return
+        }
+        val header = hd2.header
+        val toPeerId = (header["to"] as? String)?.trim()
+        val transferId = (header["transferId"] as? String)?.trim()
+        val fileId = (header["fileId"] as? String)?.trim()
+        val chunkIndex = (header["chunkIndex"] as? Number)?.toLong() ?: -1L
+        val offset = (header["offset"] as? Number)?.toLong() ?: -1L
+
+        if (toPeerId.isNullOrEmpty() || toPeerId == senderPeerId ||
+            transferId.isNullOrEmpty() || fileId.isNullOrEmpty() ||
+            chunkIndex < 0L || offset < 0L
+        ) {
+            sendError(sink, "BAD_REQUEST", "Invalid binary relay_chunk metadata")
+            return
+        }
+
+        val targetExists = synchronized(lock) {
+            expiresAt = maxOf(expiresAt, clockMs() + ttlMs)
+            peers.containsKey(toPeerId)
+        }
+        if (!targetExists) {
+            sendError(sink, "PEER_NOT_FOUND", "Target peer not found")
+            return
+        }
+
+        val forwardedHeader = LinkedHashMap<String, Any?>(header)
+        forwardedHeader["from"] = senderPeerId
+        if (!forwardedHeader.containsKey("type")) {
+            forwardedHeader["type"] = "relay_chunk"
+        }
+
+        if (toPeerId == hostPeerId) {
+            listener?.onHostBinaryRelayChunk(
+                senderPeerId,
+                forwardedHeader,
+                frameData,
+                hd2.payloadOffset,
+                hd2.payloadLength
+            )
+        } else {
+            val targetSink = clientSinks[toPeerId]
+            if (targetSink == null) {
+                sendError(sink, "PEER_NOT_FOUND", "Target peer disconnected")
+                return
+            }
+            val fastPath = header["from"] == senderPeerId && header["type"] == "relay_chunk"
+            val outBytes = if (fastPath) {
+                frameData
+            } else {
+                WebSocketCodec.encodeHd2Frame(
+                    forwardedHeader,
+                    frameData,
+                    hd2.payloadOffset,
+                    hd2.payloadLength
+                )
+            }
+            try {
+                targetSink.sendBinary(outBytes)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun sendBinaryToPeer(targetPeerId: String, frameBytes: ByteArray): Boolean {
+        val sink = clientSinks[targetPeerId] ?: return false
+        return try {
+            sink.sendBinary(frameBytes)
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 

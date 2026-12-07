@@ -25,8 +25,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CRC32
 
 /**
- * Embedded HTTP/1.1 + RFC 6455 WebSocket server running inside HotDropService.
- * Streams uploads and downloads with fixed 64 KiB buffers so multi-GB files never exhaust RAM.
+ * Embedded HTTP/1.1 (with Keep-Alive) + RFC 6455 WebSocket (Text + Binary `HD2\0`) server.
+ * Streams uploads and downloads with 256-512 KiB buffers for >10 MB/s LAN throughput without RAM bloat.
  */
 class HotDropLocalServer(
     private val engine: HotDropSessionEngine,
@@ -45,7 +45,8 @@ class HotDropLocalServer(
     companion object {
         const val DEFAULT_PORT = 5821
         const val MAX_UPLOAD_CHUNK_BYTES = 16L * 1024L * 1024L
-        private const val BUFFER_SIZE = 65536
+        private const val IO_BUFFER_SIZE = 262_144
+        private const val SOCKET_BUFFER_SIZE = 524_288
     }
 
     interface SharedFileSource {
@@ -73,9 +74,17 @@ class HotDropLocalServer(
         if (!receivedDir.exists()) receivedDir.mkdirs()
 
         val ss = try {
-            ServerSocket(preferredPort, 64, InetAddress.getByName("0.0.0.0"))
+            ServerSocket().apply {
+                reuseAddress = true
+                receiveBufferSize = SOCKET_BUFFER_SIZE
+                bind(java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), preferredPort), 64)
+            }
         } catch (_: Exception) {
-            ServerSocket(0, 64, InetAddress.getByName("0.0.0.0"))
+            ServerSocket().apply {
+                reuseAddress = true
+                receiveBufferSize = SOCKET_BUFFER_SIZE
+                bind(java.net.InetSocketAddress(InetAddress.getByName("0.0.0.0"), 0), 64)
+            }
         }
         serverSocket = ss
         boundPort = ss.localPort
@@ -86,7 +95,6 @@ class HotDropLocalServer(
             while (running.get()) {
                 try {
                     val client = ss.accept()
-                    client.tcpNoDelay = true
                     pool.execute { handleConnection(client) }
                 } catch (_: Exception) {
                     if (!running.get()) break
@@ -122,27 +130,49 @@ class HotDropLocalServer(
     private fun handleConnection(socket: Socket) {
         socket.use { sock ->
             try {
+                sock.tcpNoDelay = true
+                try {
+                    sock.receiveBufferSize = SOCKET_BUFFER_SIZE
+                    sock.sendBufferSize = SOCKET_BUFFER_SIZE
+                } catch (_: Exception) {
+                }
                 sock.soTimeout = 30_000
-                val input = BufferedInputStream(sock.getInputStream(), BUFFER_SIZE)
-                val output = BufferedOutputStream(sock.getOutputStream(), BUFFER_SIZE)
-                val lines = readHeaderLines(input) ?: return
-                val req = HttpProtocolUtils.parseRequestHead(lines) ?: return
 
-                val upgrade = req.header("upgrade")
-                val wsKey = req.header("sec-websocket-key")
-                if (upgrade != null && upgrade.equals("websocket", ignoreCase = true) && !wsKey.isNullOrBlank()) {
-                    sock.soTimeout = 0
-                    handleWebSocket(sock, input, output, wsKey)
-                    return
+                val input = BufferedInputStream(sock.getInputStream(), SOCKET_BUFFER_SIZE)
+                val output = BufferedOutputStream(sock.getOutputStream(), IO_BUFFER_SIZE)
+                val lineBuf = ByteArray(8192)
+
+                while (running.get() && !sock.isClosed) {
+                    val lines = readHeaderLines(input, lineBuf) ?: break
+                    val req = HttpProtocolUtils.parseRequestHead(lines) ?: break
+
+                    val upgrade = req.header("upgrade")
+                    val wsKey = req.header("sec-websocket-key")
+                    if (upgrade != null && upgrade.equals("websocket", ignoreCase = true) && !wsKey.isNullOrBlank()) {
+                        sock.soTimeout = 0
+                        handleWebSocket(sock, input, output, wsKey)
+                        return
+                    }
+
+                    val expect = req.header("expect")
+                    if (expect != null && expect.equals("100-continue", ignoreCase = true)) {
+                        output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                        output.flush()
+                    }
+
+                    val isHttp10 = lines[0].contains("HTTP/1.0", ignoreCase = true)
+                    val connHdr = req.header("connection")?.lowercase()
+                    val wantsKeepAlive = if (isHttp10) {
+                        connHdr?.contains("keep-alive") == true
+                    } else {
+                        connHdr?.contains("close") != true
+                    }
+
+                    val canReuse = handleHttp(sock, req, input, output, wantsKeepAlive)
+                    if (!wantsKeepAlive || !canReuse) {
+                        break
+                    }
                 }
-
-                val expect = req.header("expect")
-                if (expect != null && expect.equals("100-continue", ignoreCase = true)) {
-                    output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
-                    output.flush()
-                }
-
-                handleHttp(sock, req, input, output)
             } catch (_: Exception) {
                 // Client disconnected or timed out; socket closes cleanly in use{}
             }
@@ -176,6 +206,12 @@ class HotDropLocalServer(
                 }
             }
 
+            override fun sendBinary(data: ByteArray) {
+                synchronized(writeLock) {
+                    WebSocketCodec.writeFrame(output, WebSocketCodec.OPCODE_BINARY, data)
+                }
+            }
+
             override fun closeConnection() {
                 try {
                     socket.close()
@@ -185,7 +221,8 @@ class HotDropLocalServer(
         }
 
         var assignedPeerId: String? = null
-        val textBuffer = ByteArrayOutputStream()
+        val fragBuffer = ByteArrayOutputStream()
+        var fragOpcode = WebSocketCodec.OPCODE_TEXT
         try {
             while (running.get() && !socket.isClosed) {
                 val frame = WebSocketCodec.readFrame(input) ?: break
@@ -211,20 +248,37 @@ class HotDropLocalServer(
                                 engine.handleClientMessage(assignedPeerId!!, text)
                             }
                         } else {
-                            textBuffer.reset()
-                            textBuffer.write(frame.payload)
+                            fragOpcode = WebSocketCodec.OPCODE_TEXT
+                            fragBuffer.reset()
+                            fragBuffer.write(frame.payload)
+                        }
+                    }
+                    WebSocketCodec.OPCODE_BINARY -> {
+                        if (frame.fin) {
+                            val peer = assignedPeerId ?: break
+                            engine.handleClientBinaryMessage(peer, frame.payload)
+                        } else {
+                            fragOpcode = WebSocketCodec.OPCODE_BINARY
+                            fragBuffer.reset()
+                            fragBuffer.write(frame.payload)
                         }
                     }
                     WebSocketCodec.OPCODE_CONTINUATION -> {
-                        textBuffer.write(frame.payload)
+                        fragBuffer.write(frame.payload)
                         if (frame.fin) {
-                            val text = String(textBuffer.toByteArray(), StandardCharsets.UTF_8)
-                            textBuffer.reset()
-                            if (assignedPeerId == null) {
-                                assignedPeerId = engine.handleHello(sink, text)
-                                if (assignedPeerId == null) break
+                            val bytes = fragBuffer.toByteArray()
+                            fragBuffer.reset()
+                            if (fragOpcode == WebSocketCodec.OPCODE_BINARY) {
+                                val peer = assignedPeerId ?: break
+                                engine.handleClientBinaryMessage(peer, bytes)
                             } else {
-                                engine.handleClientMessage(assignedPeerId!!, text)
+                                val text = String(bytes, StandardCharsets.UTF_8)
+                                if (assignedPeerId == null) {
+                                    assignedPeerId = engine.handleHello(sink, text)
+                                    if (assignedPeerId == null) break
+                                } else {
+                                    engine.handleClientMessage(assignedPeerId!!, text)
+                                }
                             }
                         }
                     }
@@ -238,20 +292,31 @@ class HotDropLocalServer(
         }
     }
 
+    /**
+     * Handles a single HTTP request. Returns `true` if the TCP connection can safely remain open for Keep-Alive.
+     */
     private fun handleHttp(
         socket: Socket,
         req: HttpProtocolUtils.HttpRequestHead,
         input: InputStream,
-        output: OutputStream
-    ) {
+        output: OutputStream,
+        keepAlive: Boolean
+    ): Boolean {
         when {
             req.method == "OPTIONS" -> {
-                writeStatusAndHeaders(output, "204 No Content", mapOf(
-                    "Access-Control-Allow-Origin" to "*",
-                    "Access-Control-Allow-Methods" to "GET, POST, HEAD, OPTIONS",
-                    "Access-Control-Allow-Headers" to "Authorization, Content-Type, Content-Range, X-HotDrop-Session, X-HotDrop-Token, X-Transfer-Id, X-File-Id, X-File-Name, X-File-Size, X-Chunk-Offset, X-Chunk-CRC32, X-File-SHA256"
-                ), 0)
+                writeStatusAndHeaders(
+                    output,
+                    "204 No Content",
+                    mapOf(
+                        "Access-Control-Allow-Origin" to "*",
+                        "Access-Control-Allow-Methods" to "GET, POST, HEAD, OPTIONS",
+                        "Access-Control-Allow-Headers" to "Authorization, Content-Type, Content-Range, X-HotDrop-Session, X-HotDrop-Token, X-Transfer-Id, X-File-Id, X-File-Name, X-File-Size, X-Chunk-Offset, X-Chunk-CRC32, X-File-SHA256"
+                    ),
+                    0,
+                    keepAlive
+                )
                 output.flush()
+                return keepAlive
             }
 
             req.method == "GET" && req.path == "/status" -> {
@@ -265,13 +330,14 @@ class HotDropLocalServer(
                         "uptimeSec" to uptime
                     )
                 )
-                sendJsonResponse(output, "200 OK", body)
+                sendJsonResponse(output, "200 OK", body, keepAlive)
+                return keepAlive
             }
 
             req.method == "GET" && req.path == "/api/ice-servers" -> {
                 val (session, token) = HttpProtocolUtils.extractTokenAndSession(req)
                 val hasAuthAttempt = !session.isNullOrBlank() || !token.isNullOrBlank()
-                if (hasAuthAttempt && !isAuthorized(req, output)) return
+                if (hasAuthAttempt && !isAuthorized(req, output, keepAlive)) return false
                 val body = JsonMini.stringify(
                     linkedMapOf(
                         "iceServers" to listOf(
@@ -282,24 +348,26 @@ class HotDropLocalServer(
                         "ttlSec" to 3600
                     )
                 )
-                sendJsonResponse(output, "200 OK", body)
+                sendJsonResponse(output, "200 OK", body, keepAlive)
+                return keepAlive
             }
 
             req.method == "GET" && req.path == "/api/session" -> {
                 val isLoopback = socket.inetAddress?.isLoopbackAddress == true
-                if (!isLoopback && !isAuthorized(req, output)) return
+                if (!isLoopback && !isAuthorized(req, output, keepAlive)) return false
                 val body = JsonMini.stringify(
                     engine.buildSessionApiMap(joinUrlProvider(), connectivityProvider())
                 )
-                sendJsonResponse(output, "200 OK", body)
+                sendJsonResponse(output, "200 OK", body, keepAlive)
+                return keepAlive
             }
 
             req.method == "HEAD" && req.path.startsWith("/api/upload/") -> {
-                if (!isAuthorized(req, output)) return
+                if (!isAuthorized(req, output, keepAlive)) return false
                 val segments = req.path.removePrefix("/api/upload/").split('/').filter { it.isNotEmpty() }
                 if (segments.size < 2) {
-                    sendJsonResponse(output, "400 Bad Request", """{"ok":false,"error":"Missing transferId/fileId"}""")
-                    return
+                    sendJsonResponse(output, "400 Bad Request", """{"ok":false,"error":"Missing transferId/fileId"}""", keepAlive)
+                    return keepAlive
                 }
                 val partFile = resolvePartFile(segments[0], segments[1])
                 val received = if (partFile.exists()) partFile.length() else 0L
@@ -311,46 +379,50 @@ class HotDropLocalServer(
                         "X-Received-Bytes" to received.toString(),
                         "Access-Control-Allow-Origin" to "*"
                     ),
-                    0L
+                    0L,
+                    keepAlive
                 )
                 output.flush()
+                return keepAlive
             }
 
             req.method == "POST" && req.path == "/api/upload" -> {
-                if (!isAuthorized(req, output)) return
-                handleUploadPost(req, input, output)
+                if (!isAuthorized(req, output, keepAlive = false)) return false
+                return handleUploadPost(req, input, output, keepAlive)
             }
 
             req.method == "GET" && req.path.startsWith("/api/download/") -> {
-                if (!isAuthorized(req, output)) return
+                if (!isAuthorized(req, output, keepAlive)) return false
                 val fileId = req.path.removePrefix("/api/download/").substringBefore('/')
-                handleDownloadGet(req, fileId, output)
+                return handleDownloadGet(req, fileId, output, keepAlive)
             }
 
             req.method == "GET" || req.method == "HEAD" -> {
-                serveStaticAsset(req.path, req.method == "HEAD", output)
+                serveStaticAsset(req.path, req.method == "HEAD", output, keepAlive)
+                return keepAlive
             }
 
             else -> {
-                sendJsonResponse(output, "405 Method Not Allowed", """{"ok":false,"error":"Method not allowed"}""")
+                sendJsonResponse(output, "405 Method Not Allowed", """{"ok":false,"error":"Method not allowed"}""", keepAlive = false)
+                return false
             }
         }
     }
 
-    private fun isAuthorized(req: HttpProtocolUtils.HttpRequestHead, output: OutputStream): Boolean {
+    private fun isAuthorized(req: HttpProtocolUtils.HttpRequestHead, output: OutputStream, keepAlive: Boolean): Boolean {
         val (session, token) = HttpProtocolUtils.extractTokenAndSession(req)
         return when (engine.authenticate(session, token)) {
             HotDropSessionEngine.AuthResult.Ok -> true
             HotDropSessionEngine.AuthResult.SessionNotFound -> {
-                sendJsonResponse(output, "404 Not Found", """{"ok":false,"code":"SESSION_NOT_FOUND"}""")
+                sendJsonResponse(output, "404 Not Found", """{"ok":false,"code":"SESSION_NOT_FOUND"}""", keepAlive)
                 false
             }
             HotDropSessionEngine.AuthResult.TokenExpired -> {
-                sendJsonResponse(output, "401 Unauthorized", """{"ok":false,"code":"TOKEN_EXPIRED"}""")
+                sendJsonResponse(output, "401 Unauthorized", """{"ok":false,"code":"TOKEN_EXPIRED"}""", keepAlive)
                 false
             }
             HotDropSessionEngine.AuthResult.InvalidToken -> {
-                sendJsonResponse(output, "401 Unauthorized", """{"ok":false,"code":"INVALID_TOKEN"}""")
+                sendJsonResponse(output, "401 Unauthorized", """{"ok":false,"code":"INVALID_TOKEN"}""", keepAlive)
                 false
             }
         }
@@ -359,20 +431,21 @@ class HotDropLocalServer(
     private fun handleUploadPost(
         req: HttpProtocolUtils.HttpRequestHead,
         input: InputStream,
-        output: OutputStream
-    ) {
+        output: OutputStream,
+        keepAlive: Boolean
+    ): Boolean {
         val transferId = sanitizeId(req.header("x-transfer-id") ?: "default_transfer")
         val fileId = sanitizeId(req.header("x-file-id") ?: "file_0")
         val fileName = HttpProtocolUtils.sanitizeFilename(req.header("x-file-name") ?: "hotdrop-file.bin")
         val totalSize = req.header("x-file-size")?.toLongOrNull() ?: -1L
         val contentLength = req.header("content-length")?.toLongOrNull() ?: -1L
         if (contentLength < 0L) {
-            sendJsonResponse(output, "411 Length Required", """{"ok":false,"error":"Content-Length required"}""")
-            return
+            sendJsonResponse(output, "411 Length Required", """{"ok":false,"error":"Content-Length required"}""", keepAlive = false)
+            return false
         }
         if (contentLength > MAX_UPLOAD_CHUNK_BYTES) {
-            sendJsonResponse(output, "413 Payload Too Large", """{"ok":false,"error":"Chunk exceeds 16 MiB limit"}""")
-            return
+            sendJsonResponse(output, "413 Payload Too Large", """{"ok":false,"error":"Chunk exceeds 16 MiB limit"}""", keepAlive = false)
+            return false
         }
 
         val startOffset = HttpProtocolUtils.parseContentRangeStart(
@@ -380,8 +453,8 @@ class HotDropLocalServer(
             req.header("x-chunk-offset")
         )
         if (startOffset < 0L || (totalSize >= 0L && (startOffset > totalSize || startOffset + contentLength > totalSize))) {
-            sendJsonResponse(output, "400 Bad Request", """{"ok":false,"error":"Invalid upload byte offset or size"}""")
-            return
+            sendJsonResponse(output, "400 Bad Request", """{"ok":false,"error":"Invalid upload byte offset or size"}""", keepAlive = false)
+            return false
         }
         val expectedCrcHex = req.header("x-chunk-crc32")?.trim()?.lowercase()
         val expectedSha256 = req.header("x-file-sha256")?.trim()?.lowercase()
@@ -390,26 +463,31 @@ class HotDropLocalServer(
         partFile.parentFile?.mkdirs()
 
         val crc32 = CRC32()
-        val buf = ByteArray(BUFFER_SIZE)
+        val buf = ByteArray(IO_BUFFER_SIZE)
         var remaining = contentLength
         var written = 0L
 
         RandomAccessFile(partFile, "rw").use { raf ->
             raf.seek(startOffset)
             while (remaining > 0L) {
-                val toRead = minOf(buf.size.toLong(), remaining).toInt()
-                val n = input.read(buf, 0, toRead)
-                if (n < 0) break
-                raf.write(buf, 0, n)
-                crc32.update(buf, 0, n)
-                remaining -= n
-                written += n
+                val target = minOf(buf.size.toLong(), remaining).toInt()
+                var filled = 0
+                while (filled < target) {
+                    val n = input.read(buf, filled, target - filled)
+                    if (n < 0) break
+                    filled += n
+                }
+                if (filled == 0) break
+                raf.write(buf, 0, filled)
+                crc32.update(buf, 0, filled)
+                remaining -= filled
+                written += filled
             }
         }
 
         if (remaining > 0L) {
-            sendJsonResponse(output, "400 Bad Request", """{"ok":false,"error":"Incomplete upload body"}""")
-            return
+            sendJsonResponse(output, "400 Bad Request", """{"ok":false,"error":"Incomplete upload body"}""", keepAlive = false)
+            return false
         }
 
         if (!expectedCrcHex.isNullOrEmpty()) {
@@ -425,9 +503,10 @@ class HotDropLocalServer(
                             "expected" to expectedCrcHex,
                             "actual" to actualCrcHex
                         )
-                    )
+                    ),
+                    keepAlive
                 )
-                return
+                return keepAlive
             }
         }
 
@@ -469,19 +548,22 @@ class HotDropLocalServer(
                     "nextOffset" to receivedBytes,
                     "verified" to verified
                 )
-            )
+            ),
+            keepAlive
         )
+        return keepAlive
     }
 
     private fun handleDownloadGet(
         req: HttpProtocolUtils.HttpRequestHead,
         fileId: String,
-        output: OutputStream
-    ) {
+        output: OutputStream,
+        keepAlive: Boolean
+    ): Boolean {
         val source = sharedFiles[fileId]
         if (source == null) {
-            sendJsonResponse(output, "404 Not Found", """{"ok":false,"error":"File not found"}""")
-            return
+            sendJsonResponse(output, "404 Not Found", """{"ok":false,"error":"File not found"}""", keepAlive)
+            return keepAlive
         }
 
         val totalSize = source.size
@@ -499,10 +581,11 @@ class HotDropLocalServer(
                         "Accept-Ranges" to "bytes",
                         "Access-Control-Allow-Origin" to "*"
                     ),
-                    0L
+                    0L,
+                    keepAlive
                 )
                 output.flush()
-                return
+                return keepAlive
             }
             is HttpProtocolUtils.RangeResult.Satisfied -> {
                 val r = rangeResult.range
@@ -516,9 +599,10 @@ class HotDropLocalServer(
                         "Content-Disposition" to "attachment; filename*=UTF-8''$encodedName",
                         "Access-Control-Allow-Origin" to "*"
                     ),
-                    r.length
+                    r.length,
+                    keepAlive
                 )
-                streamFileRange(source, transferId, r.start, r.length, output)
+                return streamFileRange(source, transferId, r.start, r.length, output) && keepAlive
             }
             HttpProtocolUtils.RangeResult.None -> {
                 writeStatusAndHeaders(
@@ -530,9 +614,10 @@ class HotDropLocalServer(
                         "Content-Disposition" to "attachment; filename*=UTF-8''$encodedName",
                         "Access-Control-Allow-Origin" to "*"
                     ),
-                    totalSize
+                    totalSize,
+                    keepAlive
                 )
-                streamFileRange(source, transferId, 0L, totalSize, output)
+                return streamFileRange(source, transferId, 0L, totalSize, output) && keepAlive
             }
         }
     }
@@ -543,7 +628,8 @@ class HotDropLocalServer(
         offset: Long,
         length: Long,
         output: OutputStream
-    ) {
+    ): Boolean {
+        var completed = true
         source.openStream().use { input ->
             var skipped = 0L
             while (skipped < offset) {
@@ -555,15 +641,19 @@ class HotDropLocalServer(
                     skipped += s
                 }
             }
-            val buf = ByteArray(BUFFER_SIZE)
+            val buf = ByteArray(IO_BUFFER_SIZE)
             var remaining = length
             while (remaining > 0L) {
                 if (transferId.isNotEmpty() && isTransferStopped?.invoke(transferId) == true) {
+                    completed = false
                     break
                 }
                 val toRead = minOf(buf.size.toLong(), remaining).toInt()
                 val n = input.read(buf, 0, toRead)
-                if (n < 0) break
+                if (n < 0) {
+                    completed = false
+                    break
+                }
                 output.write(buf, 0, n)
                 remaining -= n
                 if (transferId.isNotEmpty()) {
@@ -572,12 +662,13 @@ class HotDropLocalServer(
             }
             output.flush()
         }
+        return completed
     }
 
-    private fun serveStaticAsset(rawPath: String, headOnly: Boolean, output: OutputStream) {
+    private fun serveStaticAsset(rawPath: String, headOnly: Boolean, output: OutputStream, keepAlive: Boolean) {
         val cleanPath = rawPath.trimStart('/').ifEmpty { "index.html" }
         if (cleanPath.contains("..")) {
-            sendJsonResponse(output, "403 Forbidden", """{"ok":false}""")
+            sendJsonResponse(output, "403 Forbidden", """{"ok":false}""", keepAlive)
             return
         }
         val requestedBytes = assetReader("web/$cleanPath")
@@ -586,7 +677,7 @@ class HotDropLocalServer(
         } else {
             val fallback = assetReader("web/index.html")
             if (fallback == null) {
-                sendJsonResponse(output, "404 Not Found", """{"ok":false,"error":"Asset missing"}""")
+                sendJsonResponse(output, "404 Not Found", """{"ok":false,"error":"Asset missing"}""", keepAlive)
                 return
             }
             "index.html" to fallback
@@ -599,7 +690,8 @@ class HotDropLocalServer(
                 "Cache-Control" to "no-store",
                 "Access-Control-Allow-Origin" to "*"
             ),
-            bytes.size.toLong()
+            bytes.size.toLong(),
+            keepAlive
         )
         if (!headOnly) {
             output.write(bytes)
@@ -607,7 +699,7 @@ class HotDropLocalServer(
         output.flush()
     }
 
-    private fun sendJsonResponse(output: OutputStream, status: String, jsonBody: String) {
+    private fun sendJsonResponse(output: OutputStream, status: String, jsonBody: String, keepAlive: Boolean) {
         val bytes = jsonBody.toByteArray(StandardCharsets.UTF_8)
         writeStatusAndHeaders(
             output,
@@ -617,7 +709,8 @@ class HotDropLocalServer(
                 "Cache-Control" to "no-store",
                 "Access-Control-Allow-Origin" to "*"
             ),
-            bytes.size.toLong()
+            bytes.size.toLong(),
+            keepAlive
         )
         output.write(bytes)
         output.flush()
@@ -627,11 +720,17 @@ class HotDropLocalServer(
         output: OutputStream,
         status: String,
         headers: Map<String, String>,
-        contentLength: Long
+        contentLength: Long,
+        keepAlive: Boolean
     ) {
-        val sb = StringBuilder()
+        val sb = StringBuilder(256)
         sb.append("HTTP/1.1 ").append(status).append("\r\n")
-        sb.append("Connection: close\r\n")
+        if (keepAlive) {
+            sb.append("Connection: keep-alive\r\n")
+            sb.append("Keep-Alive: timeout=30, max=1000\r\n")
+        } else {
+            sb.append("Connection: close\r\n")
+        }
         sb.append("Content-Length: ").append(contentLength).append("\r\n")
         for ((k, v) in headers) {
             sb.append(k).append(": ").append(v).append("\r\n")
@@ -640,25 +739,24 @@ class HotDropLocalServer(
         output.write(sb.toString().toByteArray(StandardCharsets.US_ASCII))
     }
 
-    private fun readHeaderLines(input: InputStream): List<String>? {
-        val lines = ArrayList<String>()
-        val lineBuf = ByteArrayOutputStream()
+    private fun readHeaderLines(input: InputStream, lineBuf: ByteArray): List<String>? {
+        val lines = ArrayList<String>(16)
+        var linePos = 0
         var totalBytes = 0
         while (totalBytes < 32768) {
             val b = input.read()
             if (b < 0) return if (lines.isEmpty()) null else lines
             totalBytes++
             if (b == '\n'.code) {
-                val raw = lineBuf.toByteArray()
-                val len = if (raw.isNotEmpty() && raw[raw.size - 1] == '\r'.code.toByte()) raw.size - 1 else raw.size
-                val line = String(raw, 0, len, StandardCharsets.US_ASCII)
-                lineBuf.reset()
+                val len = if (linePos > 0 && lineBuf[linePos - 1] == '\r'.code.toByte()) linePos - 1 else linePos
+                val line = String(lineBuf, 0, len, StandardCharsets.US_ASCII)
+                linePos = 0
                 if (line.isEmpty()) {
                     return lines
                 }
                 lines.add(line)
-            } else {
-                lineBuf.write(b)
+            } else if (linePos < lineBuf.size) {
+                lineBuf[linePos++] = b.toByte()
             }
         }
         return null
@@ -689,7 +787,7 @@ class HotDropLocalServer(
 
     private fun computeFileSha256(file: File): String {
         val md = MessageDigest.getInstance("SHA-256")
-        val buf = ByteArray(BUFFER_SIZE)
+        val buf = ByteArray(IO_BUFFER_SIZE)
         FileInputStream(file).use { fis ->
             while (true) {
                 val n = fis.read(buf)
