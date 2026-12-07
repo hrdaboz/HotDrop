@@ -448,26 +448,26 @@ class CoreProtocolTest {
 
     @Test
     fun backgroundControlQueueRunsOffCallerThreadAndSurvivesExceptions() {
-        val callerThreadId = Thread.currentThread().threadId()
+        val callerThread = Thread.currentThread()
         val queue = BackgroundControlQueue("TestControlQueue")
         val latch = java.util.concurrent.CountDownLatch(2)
-        val executedThreadIds = java.util.Collections.synchronizedList(ArrayList<Long>())
+        val executedThreads = java.util.Collections.synchronizedList(ArrayList<Thread>())
         val order = java.util.Collections.synchronizedList(ArrayList<String>())
         try {
             queue.submit {
-                executedThreadIds.add(Thread.currentThread().threadId())
+                executedThreads.add(Thread.currentThread())
                 order.add("first")
                 latch.countDown()
                 throw IllegalStateException("Simulated transient socket error")
             }
             queue.submit {
-                executedThreadIds.add(Thread.currentThread().threadId())
+                executedThreads.add(Thread.currentThread())
                 order.add("second")
                 latch.countDown()
             }
             assertTrue(latch.await(3, java.util.concurrent.TimeUnit.SECONDS))
             assertEquals(listOf("first", "second"), order)
-            assertTrue(executedThreadIds.all { it != callerThreadId })
+            assertTrue(executedThreads.all { it !== callerThread && it.name == "TestControlQueue" })
         } finally {
             queue.shutdownNow()
         }
