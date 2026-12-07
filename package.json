@@ -14,7 +14,8 @@
     "public/"
   ],
   "scripts": {
-    "start": "node signaling/server.js"
+    "start": "node signaling/server.js",
+    "test": "node --test tests/*.test.js signaling/*.test.js"
   },
   "engines": {
     "node": ">=16"

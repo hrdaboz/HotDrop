@@ -1,1211 +1,357 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" dir="ltr">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>HotDrop</title>
   <link rel="manifest" href="/manifest.json" />
-  <meta name="theme-color" content="#0a0a0a" />
+  <meta name="theme-color" content="#1A73FF" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="HotDrop" />
   <link rel="apple-touch-icon" href="/icon-192.svg" />
   <link rel="icon" type="image/svg+xml" href="/icon-192.svg" />
-  <link rel="shortcut icon" href="/icon-192.svg" />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Syne:wght@400;600;800&display=swap" rel="stylesheet" />
-  <style>
-    :root {
-      --bg: #0a0a0a;
-      --surface: #111;
-      --surface2: #161616;
-      --border: #222;
-      --accent: #e8ff47;
-      --accent2: #47c8ff;
-      --text: #f0f0f0;
-      --muted: #555;
-      --danger: #ff4747;
-      --success: #47ff9a;
-      --mono: 'JetBrains Mono', monospace;
-      --sans: 'Syne', sans-serif;
-    }
-
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-
-    body {
-      background: var(--bg);
-      color: var(--text);
-      font-family: var(--mono);
-      height: 100dvh;
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-    }
-
-    body::before {
-      content: '';
-      position: fixed;
-      inset: 0;
-      background-image:
-        linear-gradient(rgba(255,255,255,.012) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(255,255,255,.012) 1px, transparent 1px);
-      background-size: 40px 40px;
-      pointer-events: none;
-      z-index: 0;
-    }
-
-    /* ── Layout ── */
-    .app { position: relative; z-index: 1; display: flex; flex-direction: column; flex: 1; min-height: 0; }
-
-    header {
-      flex-shrink: 0;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 18px 20px;
-      border-bottom: 1px solid var(--border);
-    }
-
-    .logo { font-family: var(--sans); font-weight: 800; font-size: 1.4rem; letter-spacing: -0.03em; }
-    .logo span { color: var(--accent); }
-    .logo em { font-style: normal; font-size: 0.7rem; font-family: var(--mono); color: var(--muted); letter-spacing: 0.04em; vertical-align: middle; margin-left: 4px; opacity: 0.85; }
-
-    .conn-badge {
-      font-size: 0.62rem;
-      letter-spacing: 0.12em;
-      text-transform: uppercase;
-      padding: 3px 9px;
-      border-radius: 2px;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      transition: all 0.3s;
-    }
-    .conn-badge.connecting { color: var(--accent2); border-color: var(--accent2); }
-    .conn-badge.connected  { color: var(--success);  border-color: var(--success); animation: pulse 2s infinite; }
-    .conn-badge.error      { color: var(--danger);   border-color: var(--danger); }
-    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.5} }
-
-    main {
-      flex: 1;
-      min-height: 0;
-      padding: 24px 20px 40px;
-      max-width: 600px;
-      width: 100%;
-      margin: 0 auto;
-      overflow-y: auto;
-    }
-
-    /* ── Screens ── */
-    .screen { display: none; }
-    .screen.active { display: block; }
-
-    /* ── Home screen ── */
-    .home-hero {
-      text-align: center;
-      padding: 32px 0 40px;
-    }
-    .home-hero .hero-icon { font-size: 3.5rem; margin-bottom: 16px; }
-    .home-hero h1 { font-family: var(--sans); font-size: 1.6rem; font-weight: 800; margin-bottom: 8px; }
-    .home-hero p { font-size: 0.78rem; color: var(--muted); line-height: 1.7; max-width: 320px; margin: 0 auto; }
-
-    .home-actions { display: flex; flex-direction: column; gap: 12px; margin-top: 32px; }
-
-    .btn-primary {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 10px;
-      width: 100%;
-      padding: 16px;
-      background: var(--accent);
-      color: #000;
-      border: none;
-      border-radius: 8px;
-      font-family: var(--mono);
-      font-size: 0.88rem;
-      font-weight: 700;
-      letter-spacing: 0.05em;
-      cursor: pointer;
-      transition: opacity 0.15s;
-    }
-    .btn-primary:hover { opacity: 0.88; }
-    .btn-primary:active { opacity: 0.75; }
-
-    .btn-secondary {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 10px;
-      width: 100%;
-      padding: 16px;
-      background: transparent;
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      font-family: var(--mono);
-      font-size: 0.88rem;
-      font-weight: 500;
-      cursor: pointer;
-      transition: border-color 0.15s, background 0.15s;
-    }
-    .btn-secondary:hover { border-color: #444; background: var(--surface); }
-
-    /* ── Create screen ── */
-    .room-card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 24px;
-      margin-bottom: 20px;
-    }
-
-    .room-card-header {
-      font-size: 0.7rem;
-      text-transform: uppercase;
-      letter-spacing: 0.12em;
-      color: var(--muted);
-      margin-bottom: 16px;
-    }
-
-    .room-code {
-      font-family: var(--mono);
-      font-size: 2.8rem;
-      font-weight: 700;
-      letter-spacing: 0.22em;
-      color: var(--accent);
-      text-align: center;
-      margin-bottom: 20px;
-    }
-
-    .qr-wrap {
-      display: flex;
-      justify-content: center;
-      margin-bottom: 16px;
-    }
-
-    .qr-wrap img {
-      width: 180px;
-      height: 180px;
-      border-radius: 6px;
-    }
-
-    .waiting-msg {
-      text-align: center;
-      font-size: 0.75rem;
-      color: var(--muted);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-    }
-
-    .dot-pulse {
-      display: inline-flex;
-      gap: 4px;
-    }
-    .dot-pulse span {
-      width: 5px;
-      height: 5px;
-      background: var(--muted);
-      border-radius: 50%;
-      animation: dotbounce 1.2s infinite;
-    }
-    .dot-pulse span:nth-child(2) { animation-delay: 0.2s; }
-    .dot-pulse span:nth-child(3) { animation-delay: 0.4s; }
-    @keyframes dotbounce { 0%,80%,100%{opacity:.2} 40%{opacity:1} }
-
-    /* ── Join screen ── */
-    .join-form { margin-bottom: 20px; }
-    .join-form label { display: block; font-size: 0.72rem; color: var(--muted); margin-bottom: 8px; letter-spacing: 0.08em; text-transform: uppercase; }
-
-    .code-input {
-      width: 100%;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 16px;
-      font-family: var(--mono);
-      font-size: 2rem;
-      font-weight: 700;
-      letter-spacing: 0.22em;
-      color: var(--accent);
-      text-align: center;
-      text-transform: uppercase;
-      outline: none;
-      transition: border-color 0.15s;
-      margin-bottom: 12px;
-    }
-    .code-input:focus { border-color: var(--accent); }
-    .code-input::placeholder { color: var(--border); letter-spacing: 0.1em; }
-
-    .error-msg {
-      font-size: 0.75rem;
-      color: var(--danger);
-      text-align: center;
-      margin-bottom: 12px;
-      min-height: 18px;
-    }
-
-    /* ── Transfer screen ── */
-    .peer-info {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      background: var(--surface);
-      border: 1px solid var(--success);
-      border-radius: 8px;
-      padding: 14px 16px;
-      margin-bottom: 20px;
-      font-size: 0.78rem;
-    }
-    .peer-dot { width: 8px; height: 8px; background: var(--success); border-radius: 50%; flex-shrink: 0; animation: pulse 2s infinite; }
-    .peer-info span { color: var(--muted); }
-    .peer-info strong { color: var(--success); }
-
-    .drop-zone {
-      border: 2px dashed var(--border);
-      border-radius: 10px;
-      padding: 40px 20px;
-      text-align: center;
-      cursor: pointer;
-      transition: border-color 0.2s, background 0.2s;
-      margin-bottom: 20px;
-      position: relative;
-    }
-    .drop-zone.drag-over { border-color: var(--accent); background: rgba(232,255,71,.04); }
-    .drop-zone input { position:absolute;inset:0;opacity:0;cursor:pointer;width:100%;height:100%; }
-    .drop-icon { font-size: 2.2rem; margin-bottom: 10px; }
-    .drop-zone h3 { font-family: var(--sans); font-size: 1rem; font-weight: 700; margin-bottom: 4px; }
-    .drop-zone p { font-size: 0.72rem; color: var(--muted); }
-
-    /* Transfer items */
-    .transfers { display: flex; flex-direction: column; gap: 10px; }
-
-    .transfer-item {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 14px 16px;
-    }
-
-    .transfer-item.incoming { border-color: #1a2a1a; }
-    .transfer-item.outgoing { border-color: #1a1a2a; }
-    .transfer-item.done { border-color: var(--border); }
-
-    .transfer-header {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-bottom: 10px;
-    }
-
-    .transfer-icon { font-size: 1.1rem; flex-shrink: 0; }
-
-    .transfer-meta { flex: 1; min-width: 0; }
-    .transfer-name { font-size: 0.8rem; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-    .transfer-sub { font-size: 0.68rem; color: var(--muted); margin-top: 2px; }
-
-    .transfer-status { font-size: 0.7rem; flex-shrink: 0; }
-    .transfer-status.incoming-lbl { color: var(--accent2); }
-    .transfer-status.outgoing-lbl { color: var(--accent); }
-    .transfer-status.done-lbl { color: var(--success); }
-    .transfer-status.err-lbl { color: var(--danger); }
-
-    .progress-track { height: 3px; background: var(--border); border-radius: 2px; overflow: hidden; }
-    .progress-fill { height: 100%; border-radius: 2px; transition: width 0.15s; }
-    .progress-fill.incoming-fill { background: var(--accent2); }
-    .progress-fill.outgoing-fill { background: var(--accent); }
-
-    .download-btn {
-      margin-top: 10px;
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      background: var(--success);
-      color: #000;
-      border: none;
-      padding: 7px 14px;
-      border-radius: 4px;
-      font-family: var(--mono);
-      font-size: 0.72rem;
-      font-weight: 700;
-      cursor: pointer;
-    }
-
-    .btn-sm-ghost {
-      background: transparent;
-      border: 1px solid var(--border);
-      color: var(--muted);
-      padding: 5px 12px;
-      border-radius: 4px;
-      cursor: pointer;
-      font-family: var(--mono);
-      font-size: 0.72rem;
-      transition: color 0.15s, border-color 0.15s;
-    }
-    .btn-sm-ghost:hover { color: var(--text); border-color: #444; }
-
-    .section-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-bottom: 12px;
-    }
-    .section-title { font-family: var(--sans); font-size: 0.8rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
-
-    /* ── Install banner ── */
-    #install-banner {
-      display: none;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      background: var(--surface);
-      border: 1px solid var(--accent);
-      border-radius: 6px;
-      padding: 12px 16px;
-      margin-bottom: 20px;
-      font-size: 0.78rem;
-    }
-    #install-banner.visible { display: flex; }
-    #install-banner span { color: var(--accent); }
-    .btn-install { background: var(--accent); color: #000; border: none; padding: 7px 14px; font-family: var(--mono); font-size: 0.72rem; font-weight: 700; cursor: pointer; border-radius: 3px; white-space: nowrap; flex-shrink: 0; }
-
-    /* ── Disconnect banner ── */
-    .disconnected-banner {
-      display: none;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      background: var(--surface);
-      border: 1px solid var(--danger);
-      border-radius: 6px;
-      padding: 12px 16px;
-      margin-bottom: 20px;
-      font-size: 0.78rem;
-      color: var(--danger);
-    }
-    .disconnected-banner.visible { display: flex; }
-
-    /* ── Toast ── */
-    #toast { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%) translateY(20px); background: var(--surface); border: 1px solid var(--border); color: var(--text); padding: 10px 20px; border-radius: 6px; font-size: 0.75rem; opacity: 0; transition: opacity 0.2s, transform 0.2s; pointer-events: none; z-index: 999; white-space: nowrap; }
-    #toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
-    #toast.success { border-color: var(--success); color: var(--success); }
-    #toast.error   { border-color: var(--danger);  color: var(--danger); }
-
-    /* ── Back button ── */
-    .back-btn { background: transparent; border: none; color: var(--muted); cursor: pointer; font-family: var(--mono); font-size: 0.75rem; padding: 0; margin-bottom: 20px; display: flex; align-items: center; gap: 6px; transition: color 0.15s; }
-    .back-btn:hover { color: var(--text); }
-
-    @media (max-width: 400px) {
-      .room-code { font-size: 2.2rem; }
-    }
-
-   footer {
-      flex-shrink: 0;
-      position: relative;
-      background: var(--bg);
-      border-top: 1px solid var(--border);
-      padding: 12px 20px;
-    }
-
-    .footer-inner {
-      max-width: 600px;
-      margin: 0 auto;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 8px;
-    }
-
-    .footer-brand {
-      font-size: 0.72rem;
-      color: var(--text);
-      text-align: center;
-    }
-
-    .footer-brand span { color: var(--accent); font-weight: 700; }
-    .footer-brand a { color: var(--accent); text-decoration: none; }
-    .footer-brand a:hover { color: var(--text); }
-
-    .footer-actions {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-
-    .footer-btn {
-      font-size: 0.7rem;
-      font-family: var(--mono);
-      color: var(--muted);
-      text-decoration: none;
-      border: 1px solid var(--border);
-      padding: 5px 10px;
-      border-radius: 4px;
-      transition: color 0.15s, border-color 0.15s;
-      white-space: nowrap;
-    }
-
-    .footer-btn:hover { color: var(--text); border-color: #444; }
-    .footer-btn.coffee { color: #f5a623; border-color: #f5a623; }
-    .footer-btn.coffee:hover { background: rgba(245,166,35,0.08); }
-
-    @media (min-width: 480px) {
-      .footer-inner {
-        flex-direction: row;
-        justify-content: space-between;
-      }
-    }
-
-    /* ── Transfer screen room bar ── */
-    .room-info-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 10px 16px;
-      margin-bottom: 20px;
-      font-size: 0.75rem;
-      color: var(--muted);
-    }
-    .room-info-bar strong {
-      font-family: var(--mono);
-      font-size: 1rem;
-      font-weight: 700;
-      color: var(--accent);
-      letter-spacing: 0.15em;
-      margin-left: 6px;
-    }
-
-    /* ── QR modal ── */
-    .qr-modal {
-      display: none;
-      position: fixed;
-      inset: 0;
-      background: rgba(0,0,0,0.75);
-      z-index: 200;
-      align-items: center;
-      justify-content: center;
-    }
-    .qr-modal.visible { display: flex; }
-    .qr-modal-inner {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 28px 24px;
-      text-align: center;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 16px;
-    }
-    .qr-modal-code {
-      font-family: var(--mono);
-      font-size: 2.2rem;
-      font-weight: 700;
-      letter-spacing: 0.22em;
-      color: var(--accent);
-    }
-    .qr-modal-hint {
-      font-size: 0.72rem;
-      color: var(--muted);
-    }
-  </style>
+  <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
 <div class="app">
-  <header>
-    <div class="logo">Hot<span>Drop</span></div>
-    <span class="conn-badge" id="conn-badge">idle</span>
+  <!-- Top App Bar -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-pill" id="brand-pill">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M22 2L11 13"/>
+          <path d="M22 2L15 22L11 13L2 9L22 2Z"/>
+        </svg>
+        <span data-i18n="appTitle">HotDrop</span>
+        <span class="brand-tag" id="brand-mode-tag" style="display:none" data-i18n="localTag">LAN</span>
+      </div>
+
+      <div class="topbar-actions">
+        <span class="conn-badge" id="conn-badge">
+          <span class="conn-dot"></span>
+          <span id="conn-badge-text" data-i18n="badgeIdle">Ready</span>
+        </span>
+
+        <button class="icon-btn" id="btn-show-qr" style="display:none" data-i18n-aria="showQrAria" aria-label="Show session QR code" title="QR">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="3" width="7" height="7" rx="1"/>
+            <rect x="14" y="3" width="7" height="7" rx="1"/>
+            <rect x="3" y="14" width="7" height="7" rx="1"/>
+            <path d="M14 14h3v3h-3zM17 17h4v4h-4zM14 21h1"/>
+          </svg>
+        </button>
+
+        <button class="lang-btn" id="btn-lang-toggle" data-i18n-aria="langAria" aria-label="Switch language to Arabic">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"/>
+            <path d="M2 12h20"/>
+            <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+          </svg>
+          <span data-i18n="langSwitch">العربية</span>
+        </button>
+      </div>
+    </div>
   </header>
 
   <main>
-    <!-- Install banner -->
-    <div id="install-banner">
-      <p>Install <span>HotDrop</span> for quick access</p>
-      <button class="btn-install" id="install-btn">Install</button>
-    </div>
-
-    <!-- ── Screen: Home ── -->
-    <div class="screen active" id="screen-home">
-      <div class="home-hero">
-        <div class="hero-icon">🔥</div>
-        <h1>Drop anything, anywhere</h1>
-        <p>Send files directly between devices peer to peer — no cloud, no cables, no account needed.</p>
-      </div>
-      <div class="home-actions">
-        <button class="btn-primary" id="btn-create">
-          <span>⚡</span> Create Room
-        </button>
-        <button class="btn-secondary" id="btn-join-nav">
-          <span>🔗</span> Join with Code
-        </button>
+    <!-- Install PWA banner (only when browser supports beforeinstallprompt) -->
+    <div class="banner banner-primary" id="install-banner">
+      <span data-i18n="installBanner">Install HotDrop for instant access</span>
+      <div class="banner-actions">
+        <button class="btn-primary btn" style="padding:7px 14px;font-size:0.8rem" id="install-btn" data-i18n="installBtn">Install</button>
       </div>
     </div>
 
-    <!-- ── Screen: Create ── -->
-    <div class="screen" id="screen-create">
-      <button class="back-btn" id="back-from-create">← back</button>
-      <div class="room-card">
-        <div class="room-card-header">Room code</div>
-        <div class="room-code" id="room-code">——</div>
-        <div class="qr-wrap" id="qr-wrap">
-          <span style="color:var(--muted);font-size:0.75rem">generating…</span>
+    <!-- Reconnecting banner -->
+    <div class="banner banner-warn" id="reconnect-banner">
+      <span data-i18n="reconnectingBanner">Connection interrupted. Reconnecting to session…</span>
+      <div class="banner-actions">
+        <button class="btn-ghost" id="btn-reconnect-now" data-i18n="reconnectNow">Reconnect</button>
+      </div>
+    </div>
+
+    <!-- ── Screen 1: Entry / Manual Join Fallback (when opened without ?session=/?join=) ── -->
+    <section class="screen active" id="screen-entry" aria-labelledby="entry-heading">
+      <div class="entry-hero">
+        <div class="entry-logo-mark">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 2L11 13"/>
+            <path d="M22 2L15 22L11 13L2 9L22 2Z"/>
+          </svg>
         </div>
-        <div class="waiting-msg">
-          Waiting for someone to join
-          <span class="dot-pulse"><span></span><span></span><span></span></span>
-        </div>
+        <h1 id="entry-heading" data-i18n="entryTitle">Fast Local &amp; P2P File Sharing</h1>
+        <p data-i18n="entrySubtitle">Scan a session QR code, open a share link, or join with a session code.</p>
       </div>
-      <p style="font-size:0.72rem;color:var(--muted);text-align:center;line-height:1.7">
-        Share the code or let them scan the QR.<br/>Both devices need this page open.
-      </p>
-    </div>
 
-    <!-- ── Screen: Join ── -->
-    <div class="screen" id="screen-join">
-      <button class="back-btn" id="back-from-join">← back</button>
-      <div class="join-form">
-        <label>Enter room code</label>
-        <input class="code-input" id="code-input" maxlength="6" placeholder="XXXXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" />
-        <div class="error-msg" id="join-error"></div>
-        <button class="btn-primary" id="btn-join">
-          <span>🔗</span> Join Room
+      <div class="card">
+        <label class="field-label" for="code-input" data-i18n="joinLabel">Session code or link</label>
+        <input class="code-input" id="code-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" data-i18n-placeholder="joinPlaceholder" placeholder="e.g. A1B2C3D4" />
+        <div class="form-error" id="join-error" role="alert"></div>
+        <button class="btn btn-primary btn-full" id="btn-join">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>
+            <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>
+          </svg>
+          <span data-i18n="joinBtn">Join Session</span>
         </button>
       </div>
-    </div>
 
-    <!-- ── Screen: Transfer ── -->
-    <div class="screen" id="screen-transfer">
-      <div class="disconnected-banner" id="disconnected-banner">
-        <span>⚠ All peers disconnected</span>
-        <div style="display:flex;gap:8px;flex-shrink:0">
-          <button class="btn-sm-ghost" id="btn-new-session">New session</button>
-          <button class="btn-sm-ghost" id="btn-dismiss-banner" style="padding:5px 8px">✕</button>
+      <div class="divider-or"><span data-i18n="orDivider">or</span></div>
+
+      <button class="btn btn-secondary btn-full" id="btn-create-session">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"/>
+          <path d="M12 8v8M8 12h8"/>
+        </svg>
+        <span data-i18n="createSessionBtn">Start New Web Session</span>
+      </button>
+    </section>
+
+    <!-- ── Screen 2: Browser Session Landing (strictly TWO primary actions: SEND FILES & RECEIVE FILES) ── -->
+    <section class="screen" id="screen-landing" aria-labelledby="landing-heading">
+      <!-- Device Identity & Session Info -->
+      <div class="card card-compact identity-card">
+        <div class="identity-left">
+          <div class="device-avatar">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="5" y="2" width="14" height="20" rx="2"/>
+              <path d="M12 18h.01"/>
+            </svg>
+          </div>
+          <div class="identity-meta">
+            <div class="identity-name-row">
+              <span class="identity-name" id="my-device-name">Browser Device</span>
+              <button class="edit-name-btn" id="btn-edit-name" data-i18n-aria="editNameAria" aria-label="Edit device name">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 20h9"/>
+                  <path d="M16.5 3.5a2.121 2.121 0 1 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/>
+                </svg>
+              </button>
+            </div>
+            <div class="identity-sub">
+              <span><span data-i18n="sessionLabel">Session</span>: <span class="session-pill" id="landing-session-id">--------</span></span>
+              <span id="landing-mode-label" data-i18n="modeInternet">Internet P2P</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="banner-actions">
+          <button class="btn-ghost" id="btn-copy-link" data-i18n="copyUrlBtn">Copy Link</button>
+          <button class="btn-danger-ghost" id="btn-leave-session" data-i18n="leaveBtn">Leave</button>
         </div>
       </div>
 
-      <div class="peer-info" id="peer-info">
-        <span class="peer-dot"></span>
-        <span id="peer-info-text">Connected · <strong>1 peer</strong></span>
+      <!-- Primary Two-Action Hub -->
+      <div class="card landing-hub">
+        <h2 class="landing-title" id="landing-heading" data-i18n="landingTitle">Choose what you want to do</h2>
+        <p class="landing-subtitle" data-i18n="landingSubtitle">Connected to the session. Pick Send or Receive below — you can switch anytime.</p>
+
+        <div class="role-actions-grid">
+          <button class="role-action-btn" id="btn-role-send" type="button">
+            <span class="role-circle">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 2L11 13"/>
+                <path d="M22 2L15 22L11 13L2 9L22 2Z"/>
+              </svg>
+            </span>
+            <span class="role-label" data-i18n="actionSendTitle">SEND FILES</span>
+            <span class="role-hint" data-i18n="actionSendHint">Pick photos, videos, or documents</span>
+          </button>
+
+          <button class="role-action-btn" id="btn-role-receive" type="button">
+            <span class="role-circle">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                <polyline points="7 10 12 15 17 10"/>
+                <line x1="12" y1="15" x2="12" y2="3"/>
+              </svg>
+            </span>
+            <span class="role-label" data-i18n="actionReceiveTitle">RECEIVE FILES</span>
+            <span class="role-hint" data-i18n="actionReceiveHint">Wait for incoming files to save</span>
+          </button>
+        </div>
       </div>
 
-      <div class="room-info-bar" id="room-info-bar">
-        <span>Room:<strong id="transfer-room-code">——</strong></span>
-        <button class="btn-sm-ghost" id="btn-show-qr">show QR</button>
+      <!-- Connected Devices List -->
+      <div class="card card-compact">
+        <div class="section-header">
+          <span class="section-title">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/>
+              <circle cx="9" cy="7" r="4"/>
+              <path d="M23 21v-2a4 4 0 0 0-3-3.87"/>
+              <path d="M16 3.13a4 4 0 0 1 0 7.75"/>
+            </svg>
+            <span data-i18n="participantsTitle">Connected Devices</span>
+            <span class="count-pill" id="peer-count-pill">1</span>
+          </span>
+        </div>
+        <div class="peer-list" id="landing-peer-list"></div>
+      </div>
+    </section>
+
+    <!-- ── Screen 3: Send Mode ── -->
+    <section class="screen" id="screen-send" aria-labelledby="send-heading">
+      <div class="role-topbar">
+        <button class="back-link" id="btn-back-from-send">
+          <svg class="dir-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6"/>
+          </svg>
+          <span data-i18n="backToHome">Back</span>
+        </button>
+
+        <div class="banner-actions">
+          <span class="role-tag send" id="send-heading" data-i18n="roleSend">Sending</span>
+          <button class="btn-ghost" id="btn-switch-to-receive" data-i18n="switchToReceive">Switch to Receive</button>
+        </div>
       </div>
 
+      <!-- Target Recipient Bar -->
+      <div class="card card-compact">
+        <div class="recipient-bar" id="recipient-bar">
+          <span class="field-label" style="margin-bottom:0" data-i18n="targetLabel">Send to:</span>
+          <div id="recipient-chips" style="display:flex;gap:8px;flex-wrap:wrap"></div>
+        </div>
+      </div>
+
+      <!-- File Picker / Dropzone -->
       <div class="drop-zone" id="drop-zone">
         <input type="file" id="file-input" multiple />
-        <div class="drop-icon">⬆</div>
-        <h3>Send files</h3>
-        <p>Drop here or tap to browse</p>
-      </div>
-
-      <div id="transfers-wrap" style="display:none">
-        <div class="section-row">
-          <span class="section-title">Transfers</span>
-          <button class="btn-sm-ghost" id="clear-transfers">clear</button>
+        <input type="file" id="folder-input" webkitdirectory directory multiple style="display:none" />
+        <div class="drop-icon-circle">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+            <polyline points="17 8 12 3 7 8"/>
+            <line x1="12" y1="3" x2="12" y2="15"/>
+          </svg>
         </div>
-        <div class="transfers" id="transfers"></div>
+        <h3 data-i18n="dropTitle">Tap to choose files or drop here</h3>
+        <p data-i18n="dropHint">Supports multiple files of any type</p>
       </div>
-    </div>
+
+      <div class="picker-actions-row">
+        <button class="picker-btn" id="btn-pick-files" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+            <polyline points="14 2 14 8 20 8"/>
+          </svg>
+          <span data-i18n="pickFilesBtn">Select Files</span>
+        </button>
+        <button class="picker-btn" id="btn-pick-folder" type="button">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+          </svg>
+          <span data-i18n="pickFolderBtn">Select Folder</span>
+        </button>
+      </div>
+
+      <div class="compat-note" id="folder-compat-note" style="display:none" data-i18n="folderUnsupported">Folder selection is not supported by this browser; use Select Files.</div>
+
+      <div class="card card-compact summary-bar" id="send-summary-card" style="display:none">
+        <span id="send-summary-text"></span>
+        <span class="meta-pill cobalt" id="send-conn-pill"></span>
+      </div>
+
+      <!-- Outgoing Transfers -->
+      <div id="outgoing-wrap" style="display:none">
+        <div class="section-header">
+          <span class="section-title" data-i18n="outgoingTitle">Outgoing Transfers</span>
+          <button class="btn-ghost" id="btn-clear-outgoing" data-i18n="clearDoneBtn">Clear completed</button>
+        </div>
+        <div class="transfer-list" id="outgoing-list"></div>
+      </div>
+    </section>
+
+    <!-- ── Screen 4: Receive Mode ── -->
+    <section class="screen" id="screen-receive" aria-labelledby="receive-heading">
+      <div class="role-topbar">
+        <button class="back-link" id="btn-back-from-receive">
+          <svg class="dir-flip" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6"/>
+          </svg>
+          <span data-i18n="backToHome">Back</span>
+        </button>
+
+        <div class="banner-actions">
+          <span class="role-tag receive" id="receive-heading" data-i18n="roleReceive">Receiving</span>
+          <button class="btn-ghost" id="btn-switch-to-send" data-i18n="switchToSend">Switch to Send</button>
+        </div>
+      </div>
+
+      <div class="card receive-ready-card" id="receive-hero-card">
+        <div class="orbital-wrap idle" id="receive-orbital">
+          <svg class="orbital-svg" viewBox="0 0 116 116" aria-hidden="true">
+            <circle class="orbital-track" cx="58" cy="58" r="48"/>
+            <circle class="orbital-arc" id="receive-orbital-arc" cx="58" cy="58" r="48" stroke-dasharray="301.59" stroke-dashoffset="0"/>
+          </svg>
+          <div class="orbital-center">
+            <svg id="receive-orbital-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span class="orbital-pct" id="receive-orbital-pct" style="display:none">0%</span>
+          </div>
+        </div>
+        <h3 id="receive-hero-title" style="font-size:1.05rem;font-weight:800" data-i18n="receiveReadyTitle">Ready to receive files</h3>
+        <p id="receive-hero-sub" style="font-size:0.84rem;color:var(--muted);max-width:340px" data-i18n="receiveReadySub">Keep this page open. Incoming offers will appear below for confirmation.</p>
+        <div style="display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap">
+          <span class="meta-pill cobalt" id="receive-conn-pill"></span>
+          <span class="meta-pill" id="receive-storage-pill"></span>
+        </div>
+      </div>
+
+      <div id="incoming-wrap" style="display:none">
+        <div class="section-header">
+          <span class="section-title" data-i18n="incomingTitle">Incoming Transfers</span>
+          <button class="btn-ghost" id="btn-clear-incoming" data-i18n="clearDoneBtn">Clear completed</button>
+        </div>
+        <div class="transfer-list" id="incoming-list"></div>
+      </div>
+    </section>
   </main>
+
+  <footer class="app-footer">
+    <div class="footer-inner">
+      <span data-i18n="footerText">HotDrop · Direct Local &amp; P2P File Transfer</span>
+      <span data-i18n="footerOffline">100% Self-Contained Offline UI</span>
+    </div>
+  </footer>
 </div>
 
-<div class="qr-modal" id="qr-modal">
-  <div class="qr-modal-inner">
-    <div class="qr-modal-code" id="qr-modal-code">——</div>
-    <div id="qr-modal-img"></div>
-    <p class="qr-modal-hint">Scan to join this room</p>
-    <button class="btn-sm-ghost" id="qr-modal-close">close</button>
+<!-- QR Share Modal -->
+<div class="modal-backdrop" id="qr-modal" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
+  <div class="modal-card">
+    <h3 id="qr-modal-title" style="font-size:1.1rem;font-weight:800" data-i18n="qrTitle">Share Session</h3>
+    <div class="qr-frame" id="qr-frame"></div>
+    <div class="modal-code" id="qr-modal-code">--------</div>
+    <div class="modal-url" id="qr-modal-url"></div>
+    <p style="font-size:0.8rem;color:var(--muted)" data-i18n="qrHint">Scan this QR code or share the link to join</p>
+    <div class="modal-actions">
+      <button class="btn btn-primary" style="flex:1" id="qr-modal-copy" data-i18n="copyUrlBtn">Copy Link</button>
+      <button class="btn btn-secondary" id="qr-modal-close" data-i18n="closeBtn">Close</button>
+    </div>
   </div>
 </div>
 
-<div id="toast"></div>
-
-<footer>
-  <div class="footer-inner">
-    <span class="footer-brand">Hot<span>Drop</span> — built by <a href="https://github.com/armedjuror" target="_blank" rel="noopener">armedjuror</a></span>
-    <div class="footer-actions">
-      <a href="https://github.com/armedjuror/hotdrop" target="_blank" rel="noopener" class="footer-btn">
-        Github ⭐ <span id="star-count">—</span>
-      </a>
-      <a href="https://buymeacoffee.com/armedjuror" target="_blank" rel="noopener" class="footer-btn coffee">
-        ☕ Buy me a coffee
-      </a>
+<!-- Edit Device Name Modal -->
+<div class="modal-backdrop" id="name-modal" role="dialog" aria-modal="true" aria-labelledby="name-modal-title">
+  <div class="modal-card" style="text-align:start;align-items:stretch">
+    <h3 id="name-modal-title" style="font-size:1.05rem;font-weight:800" data-i18n="editNameTitle">Device name</h3>
+    <p style="font-size:0.8rem;color:var(--muted)" data-i18n="editNameHint">Visible to other devices in this session</p>
+    <input class="text-input" id="device-name-input" type="text" maxlength="32" />
+    <div class="modal-actions" style="justify-content:flex-end">
+      <button class="btn btn-ghost" id="name-modal-cancel" data-i18n="cancelBtn">Cancel</button>
+      <button class="btn btn-primary" id="name-modal-save" data-i18n="saveBtn">Save</button>
     </div>
   </div>
-</footer>
-<script>
-// ─────────────────────────────────────────────
-// Config — auto-detects same-origin (Railway) or localhost for dev
-// ─────────────────────────────────────────────
-const { WS_URL, IS_LOCAL } = (() => {
-  const host = window.location.hostname;
-  const isLocal = host === 'localhost' || host === '127.0.0.1' || /^192\.168\./.test(host) || /^10\./.test(host) || /^172\.(1[6-9]|2\d|3[01])\./.test(host);
-  const proto = isLocal ? 'ws' : 'wss';
-  const port = isLocal ? `:${window.location.port || 5821}` : '';
-  return { WS_URL: `${proto}://${host}${port}`, IS_LOCAL: isLocal };
-})();
+</div>
 
-if (IS_LOCAL) {
-  document.querySelector('.logo').innerHTML = 'Hot<span>Drop</span><em>.local</em>';
-}
+<div id="toast" role="status" aria-live="polite"></div>
 
-const CHUNK_SIZE = 64 * 1024; // 64KB chunks
-
-// ─────────────────────────────────────────────
-// State
-// ─────────────────────────────────────────────
-let ws = null;
-const peers = new Map(); // peerId → { pc: RTCPeerConnection, dc: RTCDataChannel | null }
-let myRole = null;       // 'creator' | 'joiner'
-let roomCode = null;
-
-// Incoming file assembly
-let incomingMeta = null;
-let incomingChunks = [];
-let incomingReceived = 0;
-
-// Transfer list
-const transferMap = new Map(); // id → { el, meta }
-
-// ─────────────────────────────────────────────
-// Screen management
-// ─────────────────────────────────────────────
-function showScreen(id) {
-  document.querySelectorAll('.screen').forEach(s => s.classList.remove('active'));
-  document.getElementById('screen-' + id).classList.add('active');
-}
-
-// ─────────────────────────────────────────────
-// Badge
-// ─────────────────────────────────────────────
-function setBadge(text, cls) {
-  const el = document.getElementById('conn-badge');
-  el.textContent = text;
-  el.className = 'conn-badge' + (cls ? ' ' + cls : '');
-}
-
-// ─────────────────────────────────────────────
-// WebSocket connection to signaling server
-// ─────────────────────────────────────────────
-function connectWS(onOpen) {
-  if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-  setBadge('connecting', 'connecting');
-  ws = new WebSocket(WS_URL);
-
-  ws.onopen = () => {
-    setBadge('signaling', 'connecting');
-    onOpen();
-  };
-
-  ws.onmessage = e => handleSignal(JSON.parse(e.data));
-
-  ws.onerror = () => {
-    setBadge('error', 'error');
-    showToast('Cannot reach signaling server', 'error');
-  };
-
-  ws.onclose = () => {
-    const anyOpen = [...peers.values()].some(p => p.dc && p.dc.readyState === 'open');
-    if (anyOpen) return; // WebRTC already up, WS not needed
-    setBadge('disconnected', 'error');
-  };
-}
-
-function wsSend(data) {
-  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(data));
-}
-
-// ─────────────────────────────────────────────
-// Signaling handler
-// ─────────────────────────────────────────────
-async function handleSignal(msg) {
-  switch (msg.type) {
-    case 'created':
-      roomCode = msg.code;
-      document.getElementById('room-code').textContent = msg.code;
-      renderQR(msg.code);
-      break;
-
-    case 'joined':
-      roomCode = msg.code;
-      // existing peers will send us offers
-      break;
-
-    case 'peer_joined': {
-      // Any peer already in the room creates an offer to the new joiner
-      setBadge('connecting', 'connecting');
-      const pc = await createPeerConnection(msg.peerId);
-      const dc = pc.createDataChannel('hotdrop', { ordered: true });
-      setupDataChannel(dc, msg.peerId);
-      const offer = await pc.createOffer();
-      await pc.setLocalDescription(offer);
-      wsSend({ type: 'offer', sdp: offer.sdp, to: msg.peerId });
-      break;
-    }
-
-    case 'offer': {
-      // Got an offer from msg.from — answer it
-      const pc = await createPeerConnection(msg.from);
-      await pc.setRemoteDescription({ type: 'offer', sdp: msg.sdp });
-      const answer = await pc.createAnswer();
-      await pc.setLocalDescription(answer);
-      wsSend({ type: 'answer', sdp: answer.sdp, to: msg.from });
-      pc.ondatachannel = e => setupDataChannel(e.channel, msg.from);
-      break;
-    }
-
-    case 'answer': {
-      const entry = peers.get(msg.from);
-      if (entry) await entry.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
-      break;
-    }
-
-    case 'ice': {
-      const entry = peers.get(msg.from);
-      if (entry && msg.candidate) {
-        try { await entry.pc.addIceCandidate(msg.candidate); } catch (_) {}
-      }
-      break;
-    }
-
-    case 'peer_left':
-      onPeerDisconnected(msg.peerId);
-      break;
-
-    case 'error':
-      document.getElementById('join-error').textContent = msg.message;
-      setBadge('idle');
-      break;
-  }
-}
-
-// ─────────────────────────────────────────────
-// WebRTC
-// ─────────────────────────────────────────────
-async function createPeerConnection(peerId) {
-  const pc = new RTCPeerConnection({
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' }
-    ]
-  });
-
-  peers.set(peerId, { pc, dc: null });
-
-  pc.onicecandidate = e => {
-    if (e.candidate) wsSend({ type: 'ice', candidate: e.candidate, to: peerId });
-  };
-
-  pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'connected') {
-      updateConnBadge();
-    } else if (['disconnected', 'failed', 'closed'].includes(pc.connectionState)) {
-      onPeerDisconnected(peerId);
-    }
-  };
-
-  return pc;
-}
-
-function setupDataChannel(channel, peerId) {
-  channel.binaryType = 'arraybuffer';
-
-  const entry = peers.get(peerId);
-  if (entry) entry.dc = channel;
-
-  channel.onopen = () => {
-    updateConnBadge();
-    if (!document.getElementById('screen-transfer').classList.contains('active')) {
-      document.getElementById('transfer-room-code').textContent = roomCode;
-      document.getElementById('qr-modal-code').textContent = roomCode;
-      renderQRInto('qr-modal-img', roomCode);
-      showScreen('transfer');
-    }
-    showToast('Peer connected!', 'success');
-  };
-
-  channel.onclose = () => onPeerDisconnected(peerId);
-  channel.onmessage = e => handleDataMessage(e.data);
-}
-
-function updateConnBadge() {
-  const count = [...peers.values()].filter(p => p.dc && p.dc.readyState === 'open').length;
-  if (count > 0) {
-    setBadge(count === 1 ? '1 peer' : `${count} peers`, 'connected');
-    document.getElementById('peer-info-text').innerHTML =
-      `Connected · <strong>${count} ${count === 1 ? 'peer' : 'peers'}</strong>`;
-  }
-}
-
-function onPeerDisconnected(peerId) {
-  const entry = peers.get(peerId);
-  if (entry) {
-    try { if (entry.dc) entry.dc.close(); } catch (_) {}
-    try { if (entry.pc) entry.pc.close(); } catch (_) {}
-    peers.delete(peerId);
-  }
-  const stillConnected = [...peers.values()].filter(p => p.dc && p.dc.readyState === 'open').length;
-  if (stillConnected === 0) {
-    setBadge('disconnected', 'error');
-    document.getElementById('peer-info-text').innerHTML = `Connected · <strong>0 peers</strong>`;
-    document.getElementById('disconnected-banner').classList.add('visible');
-    document.getElementById('drop-zone').style.pointerEvents = 'none';
-    document.getElementById('drop-zone').style.opacity = '0.4';
-  } else {
-    updateConnBadge();
-  }
-}
-
-// ─────────────────────────────────────────────
-// Data channel messages
-// ─────────────────────────────────────────────
-function handleDataMessage(data) {
-  if (typeof data === 'string') {
-    const msg = JSON.parse(data);
-
-    if (msg.type === 'file-start') {
-      incomingMeta = msg;
-      incomingChunks = [];
-      incomingReceived = 0;
-      addTransferItem(msg.id, msg.name, msg.size, 'incoming');
-    }
-
-    if (msg.type === 'file-end') {
-      const blob = new Blob(incomingChunks, { type: incomingMeta.mime || 'application/octet-stream' });
-      updateTransferDone(incomingMeta.id, blob, incomingMeta.name);
-      incomingMeta = null;
-      incomingChunks = [];
-      incomingReceived = 0;
-    }
-
-  } else {
-    // Binary chunk
-    if (!incomingMeta) return;
-    incomingChunks.push(data);
-    incomingReceived += data.byteLength;
-    const pct = Math.min(100, Math.round(incomingReceived / incomingMeta.size * 100));
-    updateTransferProgress(incomingMeta.id, pct);
-  }
-}
-
-// ─────────────────────────────────────────────
-// Send files
-// ─────────────────────────────────────────────
-async function sendFiles(files) {
-  const activeDcs = [...peers.values()]
-    .filter(p => p.dc && p.dc.readyState === 'open')
-    .map(p => p.dc);
-
-  if (activeDcs.length === 0) {
-    showToast('Not connected', 'error');
-    return;
-  }
-
-  for (const file of files) {
-    const id = Math.random().toString(36).slice(2, 10);
-    addTransferItem(id, file.name, file.size, 'outgoing');
-
-    // Send metadata to all peers
-    const startMsg = JSON.stringify({ type: 'file-start', id, name: file.name, size: file.size, mime: file.type });
-    for (const dc of activeDcs) dc.send(startMsg);
-
-    // Send chunks
-    const buffer = await file.arrayBuffer();
-    let offset = 0;
-    let sent = 0;
-
-    while (offset < buffer.byteLength) {
-      // Backpressure — wait on all peers
-      for (const dc of activeDcs) {
-        while (dc.bufferedAmount > 1024 * 1024) {
-          await new Promise(r => setTimeout(r, 20));
-        }
-      }
-      const chunk = buffer.slice(offset, offset + CHUNK_SIZE);
-      for (const dc of activeDcs) dc.send(chunk);
-      offset += chunk.byteLength;
-      sent += chunk.byteLength;
-      const pct = Math.min(100, Math.round(sent / file.size * 100));
-      updateTransferProgress(id, pct);
-    }
-
-    // Send end signal
-    const endMsg = JSON.stringify({ type: 'file-end', id });
-    for (const dc of activeDcs) dc.send(endMsg);
-    updateTransferProgress(id, 100);
-  }
-}
-
-// ─────────────────────────────────────────────
-// Transfer UI
-// ─────────────────────────────────────────────
-function addTransferItem(id, name, size, direction) {
-  const wrap = document.getElementById('transfers-wrap');
-  const list = document.getElementById('transfers');
-  wrap.style.display = 'block';
-
-  const lbl = direction === 'incoming' ? 'receiving' : 'sending';
-  const lblCls = direction === 'incoming' ? 'incoming-lbl' : 'outgoing-lbl';
-  const fillCls = direction === 'incoming' ? 'incoming-fill' : 'outgoing-fill';
-
-  const el = document.createElement('div');
-  el.className = `transfer-item ${direction}`;
-  el.id = `transfer-${id}`;
-  el.innerHTML = `
-    <div class="transfer-header">
-      <span class="transfer-icon">${fileIcon(name)}</span>
-      <div class="transfer-meta">
-        <div class="transfer-name">${escHtml(name)}</div>
-        <div class="transfer-sub">${formatSize(size)}</div>
-      </div>
-      <span class="transfer-status ${lblCls}" id="status-${id}">${lbl}</span>
-    </div>
-    <div class="progress-track">
-      <div class="progress-fill ${fillCls}" id="fill-${id}" style="width:0%"></div>
-    </div>
-    <div id="action-${id}"></div>
-  `;
-  list.prepend(el);
-  transferMap.set(id, { el, name, size, direction });
-}
-
-function updateTransferProgress(id, pct) {
-  const fill = document.getElementById(`fill-${id}`);
-  if (fill) fill.style.width = pct + '%';
-}
-
-function updateTransferDone(id, blob, name) {
-  updateTransferProgress(id, 100);
-  const status = document.getElementById(`status-${id}`);
-  if (status) { status.textContent = 'done'; status.className = 'transfer-status done-lbl'; }
-  const item = document.getElementById(`transfer-${id}`);
-  if (item) item.className = 'transfer-item done';
-
-  const actionEl = document.getElementById(`action-${id}`);
-  if (actionEl) {
-    const url = URL.createObjectURL(blob);
-    const entry = transferMap.get(id);
-    if (entry) entry.url = url;
-    const btn = document.createElement('button');
-    btn.className = 'download-btn';
-    btn.innerHTML = '↓ Save file';
-    btn.onclick = () => {
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = name;
-      a.click();
-    };
-    actionEl.appendChild(btn);
-  }
-  showToast(`Received: ${name}`, 'success');
-}
-
-// ─────────────────────────────────────────────
-// QR code generation (using free API)
-// ─────────────────────────────────────────────
-function renderQRInto(containerId, code) {
-  const wrap = document.getElementById(containerId);
-  const doRender = (origin) => {
-    const joinUrl = `${origin}?join=${code}`;
-    const img = document.createElement('img');
-    img.src = `https://api.qrserver.com/v1/create-qr-code/?size=180x180&bgcolor=111111&color=e8ff47&qzone=1&data=${encodeURIComponent(joinUrl)}`;
-    img.alt = 'QR code';
-    img.width = 180;
-    img.height = 180;
-    img.onerror = () => { wrap.innerHTML = `<span style="color:var(--muted);font-size:0.72rem">QR unavailable</span>`; };
-    wrap.innerHTML = '';
-    wrap.appendChild(img);
-  };
-
-  const host = location.hostname;
-  if (host === 'localhost' || host === '127.0.0.1') {
-    fetch('/api/local-ip')
-      .then(r => r.json())
-      .then(({ ip }) => doRender(ip ? `http://${ip}:${location.port || 5821}` : location.origin))
-      .catch(() => doRender(location.origin));
-  } else {
-    doRender(location.origin);
-  }
-}
-
-function renderQR(code) {
-  renderQRInto('qr-wrap', code);
-}
-
-// ─────────────────────────────────────────────
-// Auto-join from URL param
-// ─────────────────────────────────────────────
-function checkAutoJoin() {
-  const params = new URLSearchParams(location.search);
-  const code = params.get('join');
-  if (code) {
-    document.getElementById('code-input').value = code.toUpperCase();
-    startJoin(code.toUpperCase());
-  }
-}
-
-// ─────────────────────────────────────────────
-// Actions
-// ─────────────────────────────────────────────
-function startCreate() {
-  myRole = 'creator';
-  showScreen('create');
-  connectWS(() => wsSend({ type: 'create' }));
-}
-
-function startJoin(code) {
-  if (!code) {
-    code = document.getElementById('code-input').value.toUpperCase().trim();
-  }
-  if (code.length < 6) {
-    document.getElementById('join-error').textContent = 'Code must be 6 characters';
-    return;
-  }
-  document.getElementById('join-error').textContent = '';
-  myRole = 'joiner';
-  setBadge('joining', 'connecting');
-  connectWS(() => wsSend({ type: 'join', code }));
-}
-
-function resetSession() {
-  for (const { pc, dc } of peers.values()) {
-    try { if (dc) dc.close(); } catch (_) {}
-    try { if (pc) pc.close(); } catch (_) {}
-  }
-  peers.clear();
-  if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-  myRole = null;
-  roomCode = null;
-  incomingMeta = null;
-  incomingChunks = [];
-  incomingReceived = 0;
-  transferMap.forEach(entry => { if (entry.url) URL.revokeObjectURL(entry.url); });
-  transferMap.clear();
-  document.getElementById('transfers').innerHTML = '';
-  document.getElementById('transfers-wrap').style.display = 'none';
-  document.getElementById('disconnected-banner').classList.remove('visible');
-  document.getElementById('drop-zone').style.pointerEvents = '';
-  document.getElementById('drop-zone').style.opacity = '';
-  document.getElementById('code-input').value = '';
-  setBadge('idle');
-  showScreen('home');
-  // Clean URL
-  history.replaceState({}, '', location.pathname);
-}
-
-// ─────────────────────────────────────────────
-// Event listeners
-// ─────────────────────────────────────────────
-document.getElementById('btn-create').addEventListener('click', startCreate);
-document.getElementById('btn-join-nav').addEventListener('click', () => showScreen('join'));
-document.getElementById('btn-join').addEventListener('click', () => startJoin());
-document.getElementById('back-from-create').addEventListener('click', resetSession);
-document.getElementById('back-from-join').addEventListener('click', () => {
-  if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-  setBadge('idle');
-  showScreen('home');
-});
-document.getElementById('btn-new-session').addEventListener('click', resetSession);
-document.getElementById('btn-dismiss-banner').addEventListener('click', () => {
-  document.getElementById('disconnected-banner').classList.remove('visible');
-});
-document.getElementById('btn-show-qr').addEventListener('click', () => {
-  document.getElementById('qr-modal').classList.add('visible');
-});
-document.getElementById('qr-modal-close').addEventListener('click', () => {
-  document.getElementById('qr-modal').classList.remove('visible');
-});
-document.getElementById('qr-modal').addEventListener('click', e => {
-  if (e.target === e.currentTarget) e.currentTarget.classList.remove('visible');
-});
-document.getElementById('clear-transfers').addEventListener('click', () => {
-  transferMap.forEach(entry => { if (entry.url) URL.revokeObjectURL(entry.url); });
-  document.getElementById('transfers').innerHTML = '';
-  document.getElementById('transfers-wrap').style.display = 'none';
-  transferMap.clear();
-});
-
-document.getElementById('code-input').addEventListener('keydown', e => {
-  if (e.key === 'Enter') startJoin();
-});
-
-// File input / drop
-const dropZone = document.getElementById('drop-zone');
-const fileInput = document.getElementById('file-input');
-
-dropZone.addEventListener('dragover', e => { e.preventDefault(); dropZone.classList.add('drag-over'); });
-dropZone.addEventListener('dragleave', () => dropZone.classList.remove('drag-over'));
-dropZone.addEventListener('drop', e => {
-  e.preventDefault();
-  dropZone.classList.remove('drag-over');
-  sendFiles([...e.dataTransfer.files]);
-});
-fileInput.addEventListener('change', () => {
-  sendFiles([...fileInput.files]);
-  fileInput.value = '';
-});
-
-// Install prompt
-let deferredInstall = null;
-window.addEventListener('beforeinstallprompt', e => {
-  e.preventDefault();
-  deferredInstall = e;
-  document.getElementById('install-banner').classList.add('visible');
-});
-document.getElementById('install-btn').addEventListener('click', async () => {
-  if (!deferredInstall) return;
-  deferredInstall.prompt();
-  const { outcome } = await deferredInstall.userChoice;
-  if (outcome === 'accepted') document.getElementById('install-banner').classList.remove('visible');
-  deferredInstall = null;
-});
-
-// ─────────────────────────────────────────────
-// Utils
-// ─────────────────────────────────────────────
-function showToast(msg, type = '') {
-  const t = document.getElementById('toast');
-  t.textContent = msg;
-  t.className = 'show' + (type ? ' ' + type : '');
-  clearTimeout(t._to);
-  t._to = setTimeout(() => t.className = '', 3000);
-}
-
-function formatSize(b) {
-  if (b < 1024) return b + ' B';
-  if (b < 1048576) return (b/1024).toFixed(1) + ' KB';
-  if (b < 1073741824) return (b/1048576).toFixed(1) + ' MB';
-  return (b/1073741824).toFixed(2) + ' GB';
-}
-
-function escHtml(s) {
-  return s.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-}
-
-function fileIcon(name) {
-  const ext = name.split('.').pop().toLowerCase();
-  const m = { pdf:'📄',png:'🖼',jpg:'🖼',jpeg:'🖼',gif:'🖼',webp:'🖼',svg:'🖼',mp4:'🎬',mov:'🎬',avi:'🎬',mkv:'🎬',webm:'🎬',mp3:'🎵',wav:'🎵',flac:'🎵',m4a:'🎵',zip:'📦',tar:'📦',gz:'📦',rar:'📦',js:'💻',ts:'💻',py:'💻',sh:'💻',json:'💻',txt:'📝',md:'📝',doc:'📝',docx:'📝',xls:'📊',xlsx:'📊',csv:'📊' };
-  return m[ext] || '📁';
-}
-
-// Service Worker
-if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
-
-// Init
-checkAutoJoin();
-
-fetch('https://api.github.com/repos/armedjuror/hotdrop')
-  .then(r => r.json())
-  .then(data => {
-    document.getElementById('star-count').textContent = data.stargazers_count;
-  });
-
-</script>
+<script src="/i18n.js"></script>
+<script src="/qr.js"></script>
+<script src="/app.js"></script>
 </body>
 </html>

@@ -1,0 +1,402 @@
+package com.hotdrop.android
+
+import com.hotdrop.android.core.HostTransferCoordinator
+import com.hotdrop.android.core.HotDropSessionEngine
+import com.hotdrop.android.core.HttpProtocolUtils
+import com.hotdrop.android.core.JsonMini
+import com.hotdrop.android.core.QrCodeEncoder
+import com.hotdrop.android.core.WebSocketCodec
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+
+class CoreProtocolTest {
+
+    @Test
+    fun qrEncoderGeneratesValidFinderAndTimingPatterns() {
+        val url = "http://192.168.43.1:5821/?session=K7M4P9Q2&token=abc123XYZ_0987654321fedcba"
+        val qr = QrCodeEncoder.encode(url)
+        assertTrue((qr.size - 17) % 4 == 0)
+        assertTrue(qr.size >= 21)
+
+        assertTrue(qr.get(3, 3))
+        assertFalse(qr.get(1, 3))
+        assertTrue(qr.get(0, 0))
+        assertTrue(qr.get(qr.size - 4, 3))
+        assertTrue(qr.get(3, qr.size - 4))
+        assertTrue(qr.get(8, qr.size - 8))
+        assertTrue(qr.get(8, 6))
+        assertFalse(qr.get(9, 6))
+        assertTrue(qr.get(10, 6))
+    }
+
+    @Test
+    fun webSocketCodecRfc6455HandshakeAndFrames() {
+        val accept = WebSocketCodec.computeAcceptKey("dGhlIHNhbXBsZSBub25jZQ==")
+        assertEquals("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", accept)
+
+        val rawText = "A".repeat(500)
+        val out = ByteArrayOutputStream()
+        WebSocketCodec.writeText(out, rawText)
+        val frame = WebSocketCodec.readFrame(ByteArrayInputStream(out.toByteArray()))
+        assertNotNull(frame)
+        assertEquals(WebSocketCodec.OPCODE_TEXT, frame!!.opcode)
+        assertEquals(rawText, frame.text())
+
+        val msgBytes = "hello-hotdrop".toByteArray(StandardCharsets.UTF_8)
+        val mask = byteArrayOf(0x12, 0x34, 0x56, 0x78)
+        val maskedOut = ByteArrayOutputStream()
+        maskedOut.write(0x81)
+        maskedOut.write(0x80 or msgBytes.size)
+        maskedOut.write(mask)
+        for (i in msgBytes.indices) {
+            maskedOut.write(msgBytes[i].toInt() xor (mask[i and 3].toInt() and 0xFF))
+        }
+        val decoded = WebSocketCodec.readFrame(ByteArrayInputStream(maskedOut.toByteArray()))
+        assertEquals("hello-hotdrop", decoded!!.text())
+    }
+
+    @Test
+    fun httpRangeAndAuthParsing() {
+        val r1 = HttpProtocolUtils.parseRangeHeader("bytes=10-19", 100L)
+        assertTrue(r1 is HttpProtocolUtils.RangeResult.Satisfied)
+        val sat1 = r1 as HttpProtocolUtils.RangeResult.Satisfied
+        assertEquals(10L, sat1.range.start)
+        assertEquals(19L, sat1.range.end)
+        assertEquals(10L, sat1.range.length)
+
+        val r2 = HttpProtocolUtils.parseRangeHeader("bytes=90-", 100L) as HttpProtocolUtils.RangeResult.Satisfied
+        assertEquals(90L, r2.range.start)
+        assertEquals(99L, r2.range.end)
+
+        val r3 = HttpProtocolUtils.parseRangeHeader("bytes=-15", 100L) as HttpProtocolUtils.RangeResult.Satisfied
+        assertEquals(85L, r3.range.start)
+        assertEquals(99L, r3.range.end)
+
+        val r4 = HttpProtocolUtils.parseRangeHeader("bytes=120-150", 100L)
+        assertTrue(r4 is HttpProtocolUtils.RangeResult.Unsatisfiable)
+
+        assertEquals("safe.bin", HttpProtocolUtils.sanitizeFilename("../../etc/safe.bin"))
+
+        val head = HttpProtocolUtils.parseRequestHead(
+            listOf(
+                "GET /api/download/f_01?session=k7m4p9q2&token=tok123 HTTP/1.1",
+                "Host: 192.168.1.5:5821"
+            )
+        )!!
+        val (sess, tok) = HttpProtocolUtils.extractTokenAndSession(head)
+        assertEquals("K7M4P9Q2", sess)
+        assertEquals("tok123", tok)
+    }
+
+    private class FakeSink : HotDropSessionEngine.ClientSink {
+        override val remoteAddress: String = "192.168.1.25"
+        val messages = ArrayList<Map<String, Any?>>()
+        override fun sendJson(json: String) {
+            messages.add(JsonMini.parseObject(json))
+        }
+        override fun closeConnection() {}
+    }
+
+    @Test
+    fun sessionEngineAuthRolesAndTargetedRouting() {
+        var now = 1_000_000L
+        val engine = HotDropSessionEngine(
+            initialDeviceName = "Galaxy S20",
+            ttlMs = 60_000L,
+            clockMs = { now }
+        )
+        assertEquals(8, engine.sessionId.length)
+        assertTrue(engine.token.length >= 24)
+
+        val badSink = FakeSink()
+        val rejected = engine.handleHello(
+            badSink,
+            JsonMini.stringify(
+                mapOf(
+                    "type" to "hello",
+                    "action" to "join",
+                    "sessionId" to engine.sessionId,
+                    "token" to "wrong-token"
+                )
+            )
+        )
+        assertNull(rejected)
+        assertEquals("INVALID_TOKEN", badSink.messages.last()["code"])
+
+        val peerA = FakeSink()
+        val peerAId = engine.handleHello(
+            peerA,
+            JsonMini.stringify(
+                mapOf(
+                    "type" to "hello",
+                    "action" to "join",
+                    "sessionId" to engine.sessionId,
+                    "token" to engine.token,
+                    "deviceName" to "Browser A",
+                    "platform" to "web",
+                    "role" to "idle",
+                    "connectionMethod" to "wifi-lan"
+                )
+            )
+        )!!
+        assertEquals("welcome", peerA.messages.first()["type"])
+
+        val peerB = FakeSink()
+        val peerBId = engine.handleHello(
+            peerB,
+            JsonMini.stringify(
+                mapOf(
+                    "type" to "hello",
+                    "action" to "join",
+                    "sessionId" to engine.sessionId,
+                    "token" to engine.token,
+                    "deviceName" to "Browser B",
+                    "platform" to "web",
+                    "role" to "receive"
+                )
+            )
+        )!!
+
+        // Role switch + in-session deviceName + connectionMethod update triggers peer_list
+        engine.handleClientMessage(
+            peerAId,
+            JsonMini.stringify(
+                mapOf(
+                    "type" to "role_select",
+                    "role" to "send",
+                    "deviceName" to "Browser A Renamed",
+                    "connectionMethod" to "hotspot"
+                )
+            )
+        )
+        val lastPeerList = peerB.messages.last()
+        assertEquals("peer_list", lastPeerList["type"])
+        @Suppress("UNCHECKED_CAST")
+        val updatedPeers = lastPeerList["peers"] as List<Map<String, Any?>>
+        assertTrue(
+            updatedPeers.any {
+                it["peerId"] == peerAId &&
+                    it["deviceName"] == "Browser A Renamed" &&
+                    it["role"] == "send" &&
+                    it["connectionMethod"] == "hotspot"
+            }
+        )
+
+        // Targeted transfer_offer overwrites spoofed 'from'
+        engine.handleClientMessage(
+            peerAId,
+            JsonMini.stringify(
+                mapOf(
+                    "type" to "transfer_offer",
+                    "from" to "spoofed_peer",
+                    "to" to peerBId,
+                    "transferId" to "tr_001",
+                    "files" to listOf(mapOf("fileId" to "f1", "name" to "doc.pdf", "size" to 123))
+                )
+            )
+        )
+        val offerMsg = peerB.messages.last()
+        assertEquals("transfer_offer", offerMsg["type"])
+        assertEquals(peerAId, offerMsg["from"])
+        assertEquals("tr_001", offerMsg["transferId"])
+
+        // Self-targeting rejected
+        engine.handleClientMessage(
+            peerAId,
+            JsonMini.stringify(
+                mapOf(
+                    "type" to "transfer_offer",
+                    "to" to peerAId,
+                    "transferId" to "tr_self"
+                )
+            )
+        )
+        assertEquals("BAD_REQUEST", peerA.messages.last()["code"])
+
+        // Invalid relay_chunk negative offset rejected
+        engine.handleClientMessage(
+            peerAId,
+            JsonMini.stringify(
+                mapOf(
+                    "type" to "relay_chunk",
+                    "to" to peerBId,
+                    "transferId" to "tr_001",
+                    "fileId" to "f1",
+                    "chunkIndex" to 0,
+                    "offset" to -5,
+                    "dataB64" to "AAAA"
+                )
+            )
+        )
+        assertEquals("BAD_REQUEST", peerA.messages.last()["code"])
+
+        val oldToken = engine.token
+        val refreshed = engine.refreshSession(rotateSessionId = false)
+        assertTrue(refreshed.token != oldToken)
+        assertEquals(HotDropSessionEngine.AuthResult.InvalidToken, engine.authenticate(engine.sessionId, oldToken))
+
+        now += 120_000L
+        assertEquals(HotDropSessionEngine.AuthResult.TokenExpired, engine.authenticate(engine.sessionId, engine.token))
+    }
+
+    @Test
+    fun hostTransferCoordinatorRequiresExplicitConfirmIsolatesPeersAndHandlesLifecycle() {
+        val tempDir = Files.createTempDirectory("hotdrop_coord_").toFile()
+        val staging = File(tempDir, "staging").apply { mkdirs() }
+        val received = File(tempDir, "received").apply { mkdirs() }
+        var now = 10_000L
+
+        try {
+            val engine = HotDropSessionEngine(initialDeviceName = "AndroidHost")
+            val coordinator = HostTransferCoordinator(
+                stagingDir = staging,
+                receivedDir = received,
+                sendTargetedMessage = { peerId, msg -> engine.sendToPeer(peerId, msg) },
+                clockMs = { now }
+            )
+            engine.listener = object : HotDropSessionEngine.Listener {
+                override fun onHostTargetedMessage(fromPeerId: String, message: Map<String, Any?>) {
+                    val name = engine.snapshot().peers.firstOrNull { it.peerId == fromPeerId }?.deviceName ?: fromPeerId
+                    coordinator.handleTargetedMessage(fromPeerId, name, message)
+                }
+            }
+
+            // Pre-create partial file to verify resume offset detection
+            val partDir = File(staging, "tr_shared")
+            partDir.mkdirs()
+            File(partDir, "f_1.part").writeBytes(ByteArray(512))
+
+            val browserA = FakeSink()
+            val browserAId = engine.handleHello(
+                browserA,
+                JsonMini.stringify(
+                    mapOf(
+                        "type" to "hello",
+                        "action" to "join",
+                        "sessionId" to engine.sessionId,
+                        "token" to engine.token,
+                        "deviceName" to "Browser A",
+                        "platform" to "web",
+                        "role" to "send"
+                    )
+                )
+            )!!
+
+            val browserB = FakeSink()
+            val browserBId = engine.handleHello(
+                browserB,
+                JsonMini.stringify(
+                    mapOf(
+                        "type" to "hello",
+                        "action" to "join",
+                        "sessionId" to engine.sessionId,
+                        "token" to engine.token,
+                        "deviceName" to "Browser B",
+                        "platform" to "web",
+                        "role" to "send"
+                    )
+                )
+            )!!
+
+            // Both peers send offers using the same transferId ("tr_shared")
+            engine.handleClientMessage(
+                browserAId,
+                JsonMini.stringify(
+                    mapOf(
+                        "type" to "transfer_offer",
+                        "to" to engine.hostPeerId,
+                        "transferId" to "tr_shared",
+                        "transport" to "http",
+                        "files" to listOf(mapOf("fileId" to "f_1", "name" to "video.mp4", "size" to 1024))
+                    )
+                )
+            )
+            engine.handleClientMessage(
+                browserBId,
+                JsonMini.stringify(
+                    mapOf(
+                        "type" to "transfer_offer",
+                        "to" to engine.hostPeerId,
+                        "transferId" to "tr_shared",
+                        "transport" to "http",
+                        "files" to listOf(mapOf("fileId" to "f_b", "name" to "photo.jpg", "size" to 2048))
+                    )
+                )
+            )
+
+            // Neither should be auto-accepted!
+            assertFalse(browserA.messages.any { it["type"] == "transfer_accept" })
+            assertFalse(browserB.messages.any { it["type"] == "transfer_accept" })
+            assertEquals(2, coordinator.snapshotTransfers().size)
+
+            // Reject Browser B, Accept Browser A
+            assertTrue(coordinator.rejectIncomingOffer(browserBId, "tr_shared"))
+            assertEquals("transfer_reject", browserB.messages.last()["type"])
+
+            assertTrue(coordinator.acceptIncomingOffer(browserAId, "tr_shared"))
+            val accept = browserA.messages.last()
+            assertEquals("transfer_accept", accept["type"])
+            assertEquals("http", accept["transport"])
+            @Suppress("UNCHECKED_CAST")
+            val offsets = accept["resumeOffsets"] as Map<String, Any?>
+            assertEquals(512L, (offsets["f_1"] as Number).toLong())
+
+            // Pause & Resume
+            coordinator.pauseTransfer(browserAId, "tr_shared")
+            assertEquals("transfer_pause", browserA.messages.last()["type"])
+            coordinator.resumeTransfer(browserAId, "tr_shared")
+            assertEquals("transfer_resume", browserA.messages.last()["type"])
+
+            // Progress & Completion
+            now += 1000L
+            coordinator.onUploadChunkProgress("tr_shared", "f_1", 768L)
+            val destFile = File(received, "video.mp4").apply { writeBytes(ByteArray(1024)) }
+            coordinator.onUploadFileCompleted("tr_shared", "f_1", destFile, 1024L, true, "abc")
+            val complete = browserA.messages.last()
+            assertEquals("transfer_complete", complete["type"])
+            assertEquals("tr_shared", complete["transferId"])
+            assertEquals(true, complete["verified"])
+
+            // Outgoing transfer remote pause + resume with resumeOffsets
+            val outItem = HostTransferCoordinator.TransferFileItem("f_out", "clip.mp4", 4096L, "video/mp4")
+            coordinator.createOutgoingOffer(browserBId, "Browser B", "tr_out1", "relay", listOf(outItem)) { null }
+            coordinator.handleTargetedMessage(
+                browserBId,
+                "Browser B",
+                mapOf("type" to "transfer_accept", "transferId" to "tr_out1")
+            )
+            coordinator.handleTargetedMessage(
+                browserBId,
+                "Browser B",
+                mapOf("type" to "transfer_pause", "transferId" to "tr_out1")
+            )
+            assertEquals(
+                "paused",
+                coordinator.snapshotTransfers().first { it.transferId == "tr_out1" }.status
+            )
+            coordinator.handleTargetedMessage(
+                browserBId,
+                "Browser B",
+                mapOf(
+                    "type" to "transfer_resume",
+                    "transferId" to "tr_out1",
+                    "resumeOffsets" to mapOf("f_out" to 2048L)
+                )
+            )
+            val resumedOut = coordinator.snapshotTransfers().first { it.transferId == "tr_out1" }
+            assertEquals("transferring", resumedOut.status)
+            assertEquals(2048L, resumedOut.files.first().transferredBytes)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+}

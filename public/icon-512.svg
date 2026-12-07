@@ -1,10 +1,11 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
-  <rect width="512" height="512" fill="#0a0a0a" rx="80"/>
-  <rect x="40" y="40" width="432" height="432" fill="none" stroke="#222" stroke-width="2"/>
-  <path d="M256 130 L190 210 L222 210 L222 270 L290 270 L290 210 L322 210 Z" fill="#e8ff47"/>
-  <rect x="140" y="300" width="232" height="10" fill="#e8ff47" rx="5"/>
-  <circle cx="160" cy="348" r="12" fill="#47c8ff"/>
-  <circle cx="256" cy="348" r="12" fill="#47c8ff"/>
-  <circle cx="352" cy="348" r="12" fill="#47c8ff"/>
-  <text x="256" y="418" text-anchor="middle" font-family="monospace" font-size="36" fill="#333" letter-spacing="6">LOCAL</text>
+  <defs>
+    <linearGradient id="hdGrad512" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#2D84FF"/>
+      <stop offset="100%" stop-color="#1A73FF"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#hdGrad512)"/>
+  <circle cx="256" cy="256" r="150" fill="rgba(255,255,255,0.14)"/>
+  <path d="M144 262 L368 154 L298 368 L250 288 L320 208 L224 272 Z" fill="#FFFFFF"/>
 </svg>

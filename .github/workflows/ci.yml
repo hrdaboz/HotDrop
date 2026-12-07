@@ -1,0 +1,182 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  web-and-signaling:
+    name: Web, Signaling & CLI
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix signaling ci
+
+      - name: Check JS & Shell syntax
+        run: |
+          node -c cli.js
+          node -c signaling/server.js
+          node -c signaling/server.test.js
+          for f in public/*.js; do
+            node -c "$f"
+          done
+          bash -n local_install.sh
+          bash -n android/scripts/sync-web-assets.sh
+          bash -n android/scripts/run-unit-tests.sh
+          bash -n android/scripts/build-termux-apk.sh
+
+      - name: Verify Android bundled web assets match public/
+        run: diff -rq public android/app/src/main/assets/web
+
+      - name: Run signaling tests
+        run: npm --prefix signaling test
+
+      - name: Run root test suite (if configured)
+        run: |
+          if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
+            npm test
+          else
+            echo "No root test script configured yet; skipping root npm test."
+          fi
+
+      - name: Verify CLI daemon lifecycle
+        run: |
+          PORT=15821 node cli.js start
+          sleep 1
+          node cli.js status
+          curl -fsS http://127.0.0.1:15821/status
+          curl -fsS -o /dev/null http://127.0.0.1:15821/
+          curl -fsS -o /dev/null http://127.0.0.1:15821/app.js
+          curl -fsS -o /dev/null http://127.0.0.1:15821/i18n.js
+          curl -fsS -o /dev/null http://127.0.0.1:15821/qr.js
+          curl -fsS -o /dev/null http://127.0.0.1:15821/styles.css
+          node cli.js stop
+
+      - name: Run headless Chromium E2E smoke test
+        run: |
+          if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts['test:e2e'] ? 0 : 1)"; then
+            npm run test:e2e
+            exit 0
+          fi
+          CHROME_BIN="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          if [ -z "$CHROME_BIN" ]; then
+            echo "No Chromium/Chrome binary found on runner" >&2
+            exit 1
+          fi
+          npm install --no-save puppeteer-core
+          CHROME_BIN="$CHROME_BIN" node - <<'EOF'
+          const assert = require('assert');
+          const puppeteer = require('puppeteer-core');
+          const { createHotDropServer } = require('./signaling/server');
+
+          (async () => {
+            const srv = createHotDropServer({ mode: 'internet' });
+            await new Promise(r => srv.httpServer.listen(0, '127.0.0.1', r));
+            const port = srv.httpServer.address().port;
+            const baseUrl = `http://127.0.0.1:${port}`;
+            const browser = await puppeteer.launch({
+              executablePath: process.env.CHROME_BIN,
+              headless: true,
+              args: ['--no-sandbox', '--disable-setuid-sandbox'],
+            });
+            try {
+              const errors = [];
+              const p1 = await browser.newPage();
+              p1.on('pageerror', e => errors.push(e.message));
+              p1.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+              await p1.setViewport({ width: 390, height: 844 });
+              await p1.goto(baseUrl, { waitUntil: 'networkidle0' });
+              await p1.waitForSelector('#btn-create-session');
+              await p1.click('#btn-create-session');
+              await p1.waitForSelector('#screen-landing.active #btn-role-send');
+              await p1.waitForSelector('#screen-landing.active #btn-role-receive');
+              await p1.waitForSelector('#btn-show-qr');
+              await p1.click('#btn-show-qr');
+              await p1.waitForFunction(() => {
+                const u = document.getElementById('qr-modal-url')?.textContent || '';
+                return u.includes('session=') && u.includes('token=');
+              });
+              const sessionUrl = await p1.evaluate(() =>
+                (document.getElementById('qr-modal-url')?.textContent || '').trim()
+              );
+
+              const p2 = await browser.newPage();
+              p2.on('pageerror', e => errors.push(e.message));
+              p2.on('console', m => { if (m.type() === 'error') errors.push(m.text()); });
+              await p2.setViewport({ width: 390, height: 844 });
+              await p2.goto(sessionUrl, { waitUntil: 'networkidle0' });
+              await p2.waitForSelector('#screen-landing.active #btn-role-send');
+              await p2.waitForSelector('#screen-landing.active #btn-role-receive');
+              await p2.click('#btn-lang-toggle');
+              const dir = await p2.evaluate(() => document.documentElement.getAttribute('dir'));
+              assert.strictEqual(dir, 'rtl', 'Language toggle should switch to Arabic RTL');
+              assert.strictEqual(errors.length, 0, 'Expected zero page/console errors: ' + errors.join('; '));
+              console.log('Headless Chromium E2E smoke passed');
+            } finally {
+              await browser.close();
+              await srv.close();
+            }
+          })();
+          EOF
+
+  android:
+    name: Android Unit Tests & APK Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Android SDK 36 & Build Tools
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Verify bundled web assets match public/
+        run: diff -rq public android/app/src/main/assets/web
+
+      - name: Run Android unit tests and build Debug & Release APKs
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease -Pandroid.suppressUnsupportedCompileSdk=36
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hotdrop-android-apks
+          path: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error
+
+      - name: Upload Android unit test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-unit-test-reports
+          path: android/app/build/reports/tests/
+          if-no-files-found: ignore

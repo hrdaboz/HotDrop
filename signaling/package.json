@@ -4,7 +4,8 @@
   "description": "P2P file sharing via WebRTC — signaling server + PWA frontend",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test server.test.js"
   },
   "engines": {
     "node": ">=16"

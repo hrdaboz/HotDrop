@@ -1,8 +1,22 @@
-const CACHE = 'hotdrop-v1.0.3';
-const STATIC = ['/', '/index.html', '/manifest.json', '/icon-192.svg', '/icon-512.svg'];
+const CACHE = 'hotdrop-v2.1.0';
+const STATIC = [
+  '/',
+  '/index.html',
+  '/styles.css',
+  '/i18n.js',
+  '/qr.js',
+  '/app.js',
+  '/manifest.json',
+  '/icon-192.svg',
+  '/icon-512.svg'
+];
 
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(STATIC)).then(() => self.skipWaiting()));
+  e.waitUntil(
+    caches.open(CACHE)
+      .then(c => c.addAll(STATIC))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', e => {
@@ -14,11 +28,16 @@ self.addEventListener('activate', e => {
 });
 
 self.addEventListener('fetch', e => {
-  // Never cache API or WebSocket
-  if (e.request.url.includes('/api/') || e.request.url.startsWith('ws')) return;
+  const url = e.request.url;
+  if (url.includes('/api/') || url.includes('/status') || url.startsWith('ws')) return;
+  if (e.request.method !== 'GET') return;
+
   e.respondWith(
     caches.match(e.request).then(cached => cached || fetch(e.request).then(res => {
-      if (res.ok) caches.open(CACHE).then(c => c.put(e.request, res.clone()));
+      if (res && res.ok && res.type === 'basic') {
+        const clone = res.clone();
+        caches.open(CACHE).then(c => c.put(e.request, clone));
+      }
       return res;
     }))
   );
