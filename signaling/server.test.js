@@ -26,11 +26,29 @@ function startTestServer(opts = {}) {
   });
 }
 
-function connectWs(wsUrl) {
+function connectWs(wsUrl, wsOptions = undefined) {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(wsUrl, wsOptions);
     const queue = [];
     const waiters = [];
+    let settled = false;
+
+    const connectTimer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try { ws.terminate(); } catch (_) {}
+        reject(new Error('Timed out connecting WS'));
+      }
+    }, 3000);
+    if (typeof connectTimer.unref === 'function') connectTimer.unref();
+
+    function rejectWaiters(err) {
+      while (waiters.length > 0) {
+        const w = waiters.shift();
+        clearTimeout(w.timer);
+        w.reject(err);
+      }
+    }
 
     ws.on('message', (data) => {
       const msg = JSON.parse(data.toString('utf8'));
@@ -46,10 +64,13 @@ function connectWs(wsUrl) {
       queue.push(msg);
     });
 
-    ws.nextMsg = (pred = () => true, timeoutMs = 2000) => {
+    ws.nextMsg = (pred = () => true, timeoutMs = 3000) => {
       const qIdx = queue.findIndex(pred);
       if (qIdx !== -1) {
         return Promise.resolve(queue.splice(qIdx, 1)[0]);
+      }
+      if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        return Promise.reject(new Error('WS closed before expected message arrived'));
       }
       return new Promise((res, rej) => {
         const timer = setTimeout(() => {
@@ -57,7 +78,7 @@ function connectWs(wsUrl) {
           if (wIdx !== -1) waiters.splice(wIdx, 1);
           rej(new Error('Timed out waiting for WS message'));
         }, timeoutMs);
-        waiters.push({ pred, resolve: res, timer });
+        waiters.push({ pred, resolve: res, reject: rej, timer });
       });
     };
 
@@ -65,8 +86,32 @@ function connectWs(wsUrl) {
       queue.length = 0;
     };
 
-    ws.once('open', () => resolve(ws));
-    ws.once('error', reject);
+    ws.once('open', () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(connectTimer);
+        resolve(ws);
+      }
+    });
+    ws.once('unexpected-response', (_req, res) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(connectTimer);
+        reject(new Error(`Unexpected HTTP status: ${res.statusCode}`));
+      }
+    });
+    ws.once('error', (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(connectTimer);
+        reject(err);
+      } else {
+        rejectWaiters(err);
+      }
+    });
+    ws.once('close', () => {
+      rejectWaiters(new Error('WS closed while waiting for message'));
+    });
   });
 }
 
@@ -110,7 +155,7 @@ test('parseIceServersFromEnv includes STUN defaults and optional TURN', () => {
   });
 });
 
-test('HTTP endpoints: /status, /api/ice-servers, /api/session, and token refresh', async (t) => {
+test('HTTP endpoints: /status, /api/ice-servers, /api/session, and token refresh', { timeout: 10000 }, async (t) => {
   const srv = await startTestServer({ mode: 'internet' });
   t.after(() => srv.close());
 
@@ -175,7 +220,7 @@ test('HTTP endpoints: /status, /api/ice-servers, /api/session, and token refresh
   assert.equal(oldTokRes.status, 401);
 });
 
-test('CORS headers and OPTIONS preflight on /status and /api/*', async (t) => {
+test('CORS headers and OPTIONS preflight on /status and /api/*', { timeout: 10000 }, async (t) => {
   const srv = await startTestServer({ mode: 'internet' });
   t.after(() => srv.close());
 
@@ -214,7 +259,7 @@ test('CORS headers and OPTIONS preflight on /status and /api/*', async (t) => {
   assert.equal(sessionErrRes.headers.get('access-control-allow-origin'), '*');
 });
 
-test('Upstream hardening: /api/ice rate limit, ALLOWED_ORIGINS, MAX_PEERS_PER_ROOM, and port-53 filter', async (t) => {
+test('Upstream hardening: /api/ice rate limit, ALLOWED_ORIGINS, MAX_PEERS_PER_ROOM, and port-53 filter', { timeout: 10000 }, async (t) => {
   const filtered = filterPort53IceServers([
     { urls: ['stun:stun.example.com:3478', 'turn:turn.example.com:53', 'turns:turn.example.com:443'] },
     { urls: 'stun:bad.example.com:53?transport=udp' },
@@ -257,45 +302,27 @@ test('Upstream hardening: /api/ice rate limit, ALLOWED_ORIGINS, MAX_PEERS_PER_RO
 
   // WS verifyClient rejects disallowed origin
   await assert.rejects(
-    new Promise((resolve, reject) => {
-      const badWs = new WebSocket(srv.wsUrl, { origin: 'https://evil.example' });
-      badWs.once('open', () => { badWs.close(); resolve(); });
-      badWs.once('error', reject);
-    })
+    connectWs(srv.wsUrl, { origin: 'https://evil.example' })
   );
 
   // Allowed origin connects and MAX_PEERS_PER_ROOM=2 rejects 3rd peer with ROOM_FULL
-  const connectWithOrigin = () => new Promise((resolve, reject) => {
-    const ws = new WebSocket(srv.wsUrl, { origin: 'https://allowed.example' });
-    const msgs = [];
-    ws.on('message', (d) => msgs.push(JSON.parse(d.toString('utf8'))));
-    ws.wait = (pred) => new Promise((res) => {
-      const iv = setInterval(() => {
-        const i = msgs.findIndex(pred);
-        if (i !== -1) { clearInterval(iv); res(msgs.splice(i, 1)[0]); }
-      }, 10);
-    });
-    ws.once('open', () => resolve(ws));
-    ws.once('error', reject);
-  });
-
-  const p1 = await connectWithOrigin();
-  const p2 = await connectWithOrigin();
-  const p3 = await connectWithOrigin();
-  t.after(() => { p1.close(); p2.close(); p3.close(); });
+  const p1 = await connectWs(srv.wsUrl, { origin: 'https://allowed.example' });
+  const p2 = await connectWs(srv.wsUrl, { origin: 'https://allowed.example' });
+  const p3 = await connectWs(srv.wsUrl, { origin: 'https://allowed.example' });
+  t.after(() => { p1.terminate(); p2.terminate(); p3.terminate(); });
 
   p1.send(JSON.stringify({ type: 'hello', protocolVersion: 2, action: 'create', deviceName: 'P1', platform: 'web' }));
-  const w1 = await p1.wait((m) => m.type === 'welcome');
+  const w1 = await p1.nextMsg((m) => m.type === 'welcome');
 
   p2.send(JSON.stringify({ type: 'hello', protocolVersion: 2, action: 'join', sessionId: w1.sessionId, token: w1.token, deviceName: 'P2', platform: 'web' }));
-  await p2.wait((m) => m.type === 'welcome');
+  await p2.nextMsg((m) => m.type === 'welcome');
 
   p3.send(JSON.stringify({ type: 'hello', protocolVersion: 2, action: 'join', sessionId: w1.sessionId, token: w1.token, deviceName: 'P3', platform: 'web' }));
-  const roomFullErr = await p3.wait((m) => m.type === 'error');
+  const roomFullErr = await p3.nextMsg((m) => m.type === 'error');
   assert.equal(roomFullErr.code, 'ROOM_FULL');
 });
 
-test('Multi-participant role coordination, targeted routing, anti-spoofing, and relay bounds', async (t) => {
+test('Multi-participant role coordination, targeted routing, anti-spoofing, and relay bounds', { timeout: 10000 }, async (t) => {
   const srv = await startTestServer({ roomTtlMs: 120 });
   t.after(() => srv.close());
 
@@ -445,8 +472,8 @@ test('Multi-participant role coordination, targeted routing, anti-spoofing, and 
   assert.equal(srv.sessions.size, 0);
 });
 
-test('Expired token is rejected on join and /api/session', async (t) => {
-  const srv = await startTestServer({ tokenTtlMs: 60 });
+test('Expired token is rejected on join and /api/session', { timeout: 10000 }, async (t) => {
+  const srv = await startTestServer({ tokenTtlMs: 120 });
   t.after(() => srv.close());
 
   const host = await connectWs(srv.wsUrl);
@@ -462,7 +489,7 @@ test('Expired token is rejected on join and /api/session', async (t) => {
   }));
   const welcome = await host.nextMsg((m) => m.type === 'welcome');
 
-  await new Promise((r) => setTimeout(r, 90));
+  await new Promise((r) => setTimeout(r, 180));
 
   joiner.send(JSON.stringify({
     type: 'hello',

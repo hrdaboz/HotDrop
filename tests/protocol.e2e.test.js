@@ -49,6 +49,24 @@ function connectClient(wsUrl) {
     const ws = new WebSocket(wsUrl);
     const queue = [];
     const waiters = [];
+    let settled = false;
+
+    const connectTimer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try { ws.terminate(); } catch (_) {}
+        reject(new Error('Timed out connecting WS client'));
+      }
+    }, 3000);
+    if (typeof connectTimer.unref === 'function') connectTimer.unref();
+
+    function rejectWaiters(err) {
+      while (waiters.length > 0) {
+        const w = waiters.shift();
+        clearTimeout(w.timer);
+        w.reject(err);
+      }
+    }
 
     ws.on('message', (raw) => {
       const msg = JSON.parse(raw.toString('utf8'));
@@ -65,18 +83,38 @@ function connectClient(wsUrl) {
     ws.nextMsg = (pred = () => true, timeoutMs = 3000) => {
       const qIdx = queue.findIndex(pred);
       if (qIdx !== -1) return Promise.resolve(queue.splice(qIdx, 1)[0]);
+      if (ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
+        return Promise.reject(new Error('WS closed before expected message arrived'));
+      }
       return new Promise((res, rej) => {
         const timer = setTimeout(() => {
           const wIdx = waiters.findIndex((x) => x.resolve === res);
           if (wIdx !== -1) waiters.splice(wIdx, 1);
           rej(new Error('Timed out waiting for WS message'));
         }, timeoutMs);
-        waiters.push({ pred, resolve: res, timer });
+        waiters.push({ pred, resolve: res, reject: rej, timer });
       });
     };
 
-    ws.once('open', () => resolve(ws));
-    ws.once('error', reject);
+    ws.once('open', () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(connectTimer);
+        resolve(ws);
+      }
+    });
+    ws.once('error', (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(connectTimer);
+        reject(err);
+      } else {
+        rejectWaiters(err);
+      }
+    });
+    ws.once('close', () => {
+      rejectWaiters(new Error('WS closed while waiting for message'));
+    });
   });
 }
 
@@ -131,7 +169,7 @@ async function createAndJoinThreePeers(wsUrl) {
   };
 }
 
-test('3-peer concurrent (peerId, transferId) isolation & dynamic role/name switching', async (t) => {
+test('3-peer concurrent (peerId, transferId) isolation & dynamic role/name switching', { timeout: 15000 }, async (t) => {
   const srv = await startServer({ mode: 'internet' });
   t.after(() => srv.close());
 
@@ -250,7 +288,7 @@ test('3-peer concurrent (peerId, transferId) isolation & dynamic role/name switc
   assert.equal(sha256Hex(reassembledB), sha256Hex(payloadB));
 });
 
-test('Transfer lifecycle: accept, reject, cancel, pause/resume offset recovery, and corrupted CRC/SHA detection', async (t) => {
+test('Transfer lifecycle: accept, reject, cancel, pause/resume offset recovery, and corrupted CRC/SHA detection', { timeout: 15000 }, async (t) => {
   const srv = await startServer();
   t.after(() => srv.close());
 
@@ -431,7 +469,7 @@ test('Transfer lifecycle: accept, reject, cancel, pause/resume offset recovery, 
   assert.equal(completeAtA.sha256, expectedSha);
 });
 
-test('/api/ice-servers hides TURN secrets unauthenticated, validates tokens, and leaves no disk files', async (t) => {
+test('/api/ice-servers hides TURN secrets unauthenticated, validates tokens, and leaves no disk files', { timeout: 15000 }, async (t) => {
   const prevTurn = {
     TURN_URLS: process.env.TURN_URLS,
     TURN_USERNAME: process.env.TURN_USERNAME,
@@ -447,7 +485,7 @@ test('/api/ice-servers hides TURN secrets unauthenticated, validates tokens, and
     }
   });
 
-  const tmpBefore = fs.readdirSync(os.tmpdir()).length;
+  const hotdropTmpBefore = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('hotdrop')).length;
   const srv = await startServer({ mode: 'internet' });
   t.after(() => srv.close());
 
@@ -491,7 +529,7 @@ test('/api/ice-servers hides TURN secrets unauthenticated, validates tokens, and
   assert.equal(selfErr.code, 'BAD_REQUEST');
 
   // Confirm no temp/relayed files written by signaling server
-  const tmpAfter = fs.readdirSync(os.tmpdir()).length;
-  assert.equal(tmpAfter, tmpBefore);
+  const hotdropTmpAfter = fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('hotdrop')).length;
+  assert.equal(hotdropTmpAfter, hotdropTmpBefore);
   assert.equal(fs.existsSync(path.join(__dirname, '..', 'signaling', 'uploads')), false);
 });

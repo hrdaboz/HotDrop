@@ -817,12 +817,27 @@ function createHotDropServer(options = {}) {
     for (const client of wss.clients) {
       try { client.terminate(); } catch (_) {}
     }
+    if (typeof httpServer.closeIdleConnections === 'function') {
+      httpServer.closeIdleConnections();
+    }
+    if (typeof httpServer.closeAllConnections === 'function') {
+      httpServer.closeAllConnections();
+    }
     return new Promise((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      const fallback = setTimeout(done, 1000);
+      if (typeof fallback.unref === 'function') fallback.unref();
+
       wss.close(() => {
         if (typeof httpServer.closeAllConnections === 'function') {
           httpServer.closeAllConnections();
         }
-        httpServer.close(() => resolve());
+        httpServer.close(done);
       });
     });
   }

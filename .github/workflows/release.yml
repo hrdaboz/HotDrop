@@ -18,6 +18,7 @@ jobs:
   release:
     name: Build & Publish Release
     runs-on: ubuntu-latest
+    timeout-minutes: 10
 
     steps:
       - name: Checkout
@@ -41,11 +42,11 @@ jobs:
 
       - name: Install & test Node signaling/web
         run: |
-          npm ci
-          npm --prefix signaling ci
-          npm --prefix signaling test
+          npm ci --no-audit --no-fund
+          npm --prefix signaling ci --no-audit --no-fund
+          npm --prefix signaling test -- --test-timeout=60000
           if node -e "const p=require('./package.json'); process.exit(p.scripts && p.scripts.test ? 0 : 1)"; then
-            npm test
+            npm test -- --test-timeout=60000
           fi
 
       - name: Set up JDK 17
