@@ -1,7 +1,7 @@
 {
   "name": "hotdrop",
-  "version": "1.0.3",
-  "description": "P2P LAN & internet file sharing via WebRTC — no cloud, no installs, just a URL",
+  "version": "1.1.0",
+  "description": "P2P LAN & internet file sharing via WebRTC \u2014 no cloud, no installs, just a URL",
   "preferGlobal": true,
   "bin": {
     "hotdrop": "./cli.js"
@@ -18,7 +18,7 @@
     "test": "node --test tests/*.test.js signaling/*.test.js"
   },
   "engines": {
-    "node": ">=16"
+    "node": ">=18"
   },
   "keywords": [
     "webrtc",

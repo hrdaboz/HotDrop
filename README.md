@@ -2,13 +2,13 @@
 
 [![npm version](https://img.shields.io/npm/v/hotdrop)](https://www.npmjs.com/package/hotdrop)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D16-brightgreen)](https://nodejs.org)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D18-brightgreen)](https://nodejs.org)
 
 > Serverless P2P file sharing — no cloud, no installs, just a URL.
 
 Files transfer **directly between browsers** via WebRTC. The server only brokers the initial handshake — it never sees your files. Supports multiple peers per room, works across any network, and runs offline on a local LAN with zero internet usage.
 
-**[Try it live](https://hotdrop.armedjuror.in)** · [npm](https://www.npmjs.com/package/hotdrop) · [Buy me a coffee](https://buymeacoffee.com/armedjuror)
+**[Try it live](https://hotdrop.ajwadjuman.com)** · [npm](https://www.npmjs.com/package/hotdrop) · [Buy me a coffee](https://buymeacoffee.com/armedjuror)
 
 ---
 
@@ -18,6 +18,8 @@ Files transfer **directly between browsers** via WebRTC. The server only brokers
 - [Installation](#installation)
   - [Global CLI (local network)](#global-cli-local-network)
   - [Self-hosted server](#self-hosted-server)
+  - [TURN relay (Cloudflare)](#turn-relay-cloudflare)
+  - [Configuration](#configuration)
 - [CLI reference](#cli-reference)
 - [Architecture](#architecture)
 - [Features](#features)
@@ -63,16 +65,83 @@ The UI shows a **HotDrop.local** label when connected to a local server.
 
 ### Self-hosted server
 
-To run HotDrop on a VPS or cloud server (accessible over the internet):
+To run HotDrop on a VPS (accessible over the internet), run it with systemd behind nginx with TLS. The client uses `wss://` on HTTPS origins, and the signaling WebSocket is served on the same domain as the app.
 
 ```bash
 git clone https://github.com/armedjuror/hotdrop
 cd hotdrop
-npm install
-npm start
+npm ci --omit=dev
 ```
 
-Set the `PORT` environment variable if needed (defaults to `5821`). For production, place it behind a reverse proxy (nginx, Caddy) with TLS — the client requires `wss://` on HTTPS origins.
+`/etc/systemd/system/hotdrop.service`:
+
+```ini
+[Unit]
+Description=HotDrop
+After=network.target
+
+[Service]
+WorkingDirectory=/path/to/hotdrop
+ExecStart=/usr/bin/node signaling/server.js
+Environment=PORT=5821 HOST=127.0.0.1
+# Optional: Cloudflare TURN relay (see below)
+# Environment=CF_TURN_KEY_ID=...
+# Environment=CF_TURN_API_TOKEN=...
+User=www-data
+Restart=always
+MemoryMax=150M
+NoNewPrivileges=true
+ProtectSystem=strict
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+nginx site (WebSocket upgrade headers are required):
+
+```nginx
+server {
+    listen 80;
+    server_name hotdrop.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:5821;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 3600s;
+    }
+}
+```
+
+Then `sudo certbot --nginx -d hotdrop.example.com`. Behind Cloudflare's proxy, set SSL mode to **Full (strict)**; the server pings every WebSocket every 30s, so Cloudflare's 100s idle timeout does not drop rooms that are waiting for a peer.
+
+### TURN relay (Cloudflare)
+
+Direct P2P fails on many real networks: mobile carriers (CGNAT), symmetric-NAT ISPs, VPNs, and routers without hairpin NAT. A TURN relay fixes this — the browser still uses a direct connection whenever one works, and only falls back to the relay when it cannot. The badge shows `direct` or `relayed` per connection.
+
+HotDrop uses [Cloudflare Realtime TURN](https://developers.cloudflare.com/realtime/turn/):
+
+1. Cloudflare dashboard → **Realtime → TURN** → create a TURN key. Copy the key ID and API token.
+2. Set `CF_TURN_KEY_ID` and `CF_TURN_API_TOKEN` in the server's environment and restart.
+
+The server exchanges the API token for short-lived credentials (`GET /api/ice`, cached, rate-limited per IP) — the token never reaches the browser. Without these variables, HotDrop runs STUN-only. Check Cloudflare's current pricing for the free monthly allowance.
+
+### Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `PORT` | `5821` | HTTP/WebSocket port |
+| `HOST` | `0.0.0.0` | Bind address (`127.0.0.1` behind a reverse proxy) |
+| `CF_TURN_KEY_ID` / `CF_TURN_API_TOKEN` | — | Enable the Cloudflare TURN relay |
+| `TURN_TTL_SECONDS` | `7200` | Lifetime of issued TURN credentials |
+| `ICE_RATE_MAX` | `30` | `/api/ice` requests per IP per 10 minutes |
+| `ALLOWED_ORIGINS` | — | Comma-separated page origins allowed to open a WebSocket (empty = any) |
+| `MAX_PEERS_PER_ROOM` | `16` | Room size cap |
 
 ---
 
@@ -109,7 +178,7 @@ Each pair of peers maintains its own direct P2P connection (mesh topology). Send
 ## Features
 
 - No client installs — works in any modern browser
-- Pure P2P — files never touch the server
+- Pure P2P — files never touch the server (with optional TURN relay, files pass through the relay encrypted end to end by WebRTC DTLS)
 - Multi-peer rooms — send to multiple devices at once
 - Room grace period — rooms stay alive for 5 minutes after the last peer disconnects, allowing rejoin without recreating
 - LAN mode — run locally for zero-internet intra-network transfers
@@ -124,7 +193,7 @@ Each pair of peers maintains its own direct P2P connection (mesh topology). Send
 - All peers must have the page open simultaneously (no store-and-forward)
 - Multi-peer upload cost: a 1 GB file sent to 3 peers uses 2 GB of upload
 - Large files (>1 GB) may be constrained by device RAM
-- No TURN relay — if NAT traversal fails, there is no fallback
+- Without TURN configured, peers behind strict NATs, CGNAT or VPNs cannot connect; relayed transfers use TURN bandwidth
 - WebRTC on iOS requires Safari 16+ or any browser on iOS 16+
 
 ---

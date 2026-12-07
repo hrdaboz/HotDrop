@@ -8,6 +8,7 @@ const {
   generateSessionId,
   generateToken,
   parseIceServersFromEnv,
+  filterPort53IceServers,
 } = require('./server');
 
 function startTestServer(opts = {}) {
@@ -91,7 +92,8 @@ test('CSPRNG generators produce valid unique IDs and tokens', () => {
 
 test('parseIceServersFromEnv includes STUN defaults and optional TURN', () => {
   const def = parseIceServersFromEnv({});
-  assert.equal(def.length, 2);
+  assert.equal(def.length, 3);
+  assert.ok(def.some((s) => s.urls === 'stun:stun.cloudflare.com:3478'));
   assert.match(def[0].urls, /^stun:/);
 
   const withTurn = parseIceServersFromEnv({
@@ -210,6 +212,87 @@ test('CORS headers and OPTIONS preflight on /status and /api/*', async (t) => {
   });
   assert.equal(sessionErrRes.status, 404);
   assert.equal(sessionErrRes.headers.get('access-control-allow-origin'), '*');
+});
+
+test('Upstream hardening: /api/ice rate limit, ALLOWED_ORIGINS, MAX_PEERS_PER_ROOM, and port-53 filter', async (t) => {
+  const filtered = filterPort53IceServers([
+    { urls: ['stun:stun.example.com:3478', 'turn:turn.example.com:53', 'turns:turn.example.com:443'] },
+    { urls: 'stun:bad.example.com:53?transport=udp' },
+  ]);
+  assert.deepEqual(filtered, [
+    { urls: ['stun:stun.example.com:3478', 'turns:turn.example.com:443'] },
+  ]);
+
+  const srv = await startTestServer({
+    mode: 'internet',
+    maxPeersPerRoom: 2,
+    iceRateMax: 2,
+    allowedOrigins: ['https://allowed.example'],
+  });
+  t.after(() => srv.close());
+
+  // /status exposes Cache-Control: no-store and peers count
+  const stRes = await fetch(`${srv.baseUrl}/status`, { headers: { Origin: 'https://allowed.example' } });
+  assert.equal(stRes.status, 200);
+  assert.equal(stRes.headers.get('cache-control'), 'no-store');
+  assert.equal(stRes.headers.get('access-control-allow-origin'), 'https://allowed.example');
+  const stJson = await stRes.json();
+  assert.equal(typeof stJson.peers, 'number');
+
+  // Disallowed origin preflight rejected with 403 and no ACAO header
+  const badCors = await fetch(`${srv.baseUrl}/api/ice`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://evil.example' },
+  });
+  assert.equal(badCors.status, 403);
+  assert.equal(badCors.headers.get('access-control-allow-origin'), null);
+
+  // /api/ice per-IP rate limiting (max 2 requests, 3rd returns 429)
+  const ice1 = await fetch(`${srv.baseUrl}/api/ice`);
+  const ice2 = await fetch(`${srv.baseUrl}/api/ice`);
+  const ice3 = await fetch(`${srv.baseUrl}/api/ice`);
+  assert.equal(ice1.status, 200);
+  assert.equal(ice2.status, 200);
+  assert.equal(ice3.status, 429);
+
+  // WS verifyClient rejects disallowed origin
+  await assert.rejects(
+    new Promise((resolve, reject) => {
+      const badWs = new WebSocket(srv.wsUrl, { origin: 'https://evil.example' });
+      badWs.once('open', () => { badWs.close(); resolve(); });
+      badWs.once('error', reject);
+    })
+  );
+
+  // Allowed origin connects and MAX_PEERS_PER_ROOM=2 rejects 3rd peer with ROOM_FULL
+  const connectWithOrigin = () => new Promise((resolve, reject) => {
+    const ws = new WebSocket(srv.wsUrl, { origin: 'https://allowed.example' });
+    const msgs = [];
+    ws.on('message', (d) => msgs.push(JSON.parse(d.toString('utf8'))));
+    ws.wait = (pred) => new Promise((res) => {
+      const iv = setInterval(() => {
+        const i = msgs.findIndex(pred);
+        if (i !== -1) { clearInterval(iv); res(msgs.splice(i, 1)[0]); }
+      }, 10);
+    });
+    ws.once('open', () => resolve(ws));
+    ws.once('error', reject);
+  });
+
+  const p1 = await connectWithOrigin();
+  const p2 = await connectWithOrigin();
+  const p3 = await connectWithOrigin();
+  t.after(() => { p1.close(); p2.close(); p3.close(); });
+
+  p1.send(JSON.stringify({ type: 'hello', protocolVersion: 2, action: 'create', deviceName: 'P1', platform: 'web' }));
+  const w1 = await p1.wait((m) => m.type === 'welcome');
+
+  p2.send(JSON.stringify({ type: 'hello', protocolVersion: 2, action: 'join', sessionId: w1.sessionId, token: w1.token, deviceName: 'P2', platform: 'web' }));
+  await p2.wait((m) => m.type === 'welcome');
+
+  p3.send(JSON.stringify({ type: 'hello', protocolVersion: 2, action: 'join', sessionId: w1.sessionId, token: w1.token, deviceName: 'P3', platform: 'web' }));
+  const roomFullErr = await p3.wait((m) => m.type === 'error');
+  assert.equal(roomFullErr.code, 'ROOM_FULL');
 });
 
 test('Multi-participant role coordination, targeted routing, anti-spoofing, and relay bounds', async (t) => {

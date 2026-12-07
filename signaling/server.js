@@ -34,6 +34,9 @@ const TARGETED_RELAY_TYPES = new Set([
 const MAX_WS_PAYLOAD_BYTES = 512 * 1024; // 512 KiB max WS frame
 const MAX_RELAY_CHUNK_B64_LEN = 360 * 1024; // ~270 KiB decoded chunk max
 const MAX_PEER_BUFFERED_BYTES = 4 * 1024 * 1024; // 4 MiB backpressure guard
+const DEFAULT_HEARTBEAT_MS = 30 * 1000;
+const ICE_CACHE_MS = 10 * 60 * 1000;
+const ICE_RATE_WINDOW_MS = 10 * 60 * 1000;
 
 function getLocalIP() {
   for (const ifaces of Object.values(os.networkInterfaces())) {
@@ -81,6 +84,16 @@ function sanitizeString(val, fallback, maxLen = 64) {
   return cleaned.slice(0, maxLen);
 }
 
+function parseAllowedOrigins(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map(s => String(s).trim().replace(/\/+$/, '')).filter(Boolean);
+  }
+  return String(raw || '')
+    .split(',')
+    .map(s => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
 function parseStunServersFromEnv(env = process.env) {
   const iceServers = [];
   const stunEnv = env.STUN_URLS || '';
@@ -90,6 +103,7 @@ function parseStunServersFromEnv(env = process.env) {
     }
   } else {
     iceServers.push(
+      { urls: 'stun:stun.cloudflare.com:3478' },
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' }
     );
@@ -110,14 +124,23 @@ function parseIceServersFromEnv(env = process.env) {
   return iceServers;
 }
 
-async function fetchCloudflareTurnServers(env = process.env) {
-  const tokenId = env.CF_TURN_TOKEN_ID;
-  const apiToken = env.CF_TURN_API_TOKEN;
-  if (!tokenId || !apiToken) return null;
+function filterPort53IceServers(servers) {
+  return servers
+    .map(s => ({
+      ...s,
+      urls: [].concat(s.urls).filter(u => !/:53(\?|$)/.test(u)),
+    }))
+    .filter(s => s.urls.length > 0);
+}
 
-  const ttl = Number(env.CF_TURN_TTL_SEC) || 3600;
+async function fetchCloudflareTurnServers(env = process.env) {
+  const keyId = env.CF_TURN_KEY_ID || env.CF_TURN_TOKEN_ID || '';
+  const apiToken = env.CF_TURN_API_TOKEN || '';
+  if (!keyId || !apiToken) return null;
+
+  const ttl = Number(env.TURN_TTL_SECONDS || env.CF_TURN_TTL_SEC) || 2 * 60 * 60;
   const res = await fetch(
-    `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(tokenId)}/credentials/generate-ice-servers`,
+    `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
     {
       method: 'POST',
       headers: {
@@ -125,12 +148,13 @@ async function fetchCloudflareTurnServers(env = process.env) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({ ttl }),
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(5000),
     }
   );
-  if (!res.ok) return null;
+  if (!res.ok) throw new Error(`Cloudflare TURN ${res.status}`);
   const data = await res.json();
-  return Array.isArray(data.iceServers) ? data.iceServers : null;
+  if (!Array.isArray(data.iceServers) || !data.iceServers.length) return null;
+  return filterPort53IceServers(data.iceServers);
 }
 
 function createHotDropServer(options = {}) {
@@ -140,11 +164,66 @@ function createHotDropServer(options = {}) {
   const roomTtlMs = Number(options.roomTtlMs || process.env.HOTDROP_ROOM_TTL_MS) || 5 * 60 * 1000;
   const publicDir = options.publicDir || path.join(__dirname, '..', 'public');
   const maxCreatesPerMinute = Number(options.maxCreatesPerMinute || process.env.HOTDROP_MAX_CREATES_PER_MIN) || 60;
+  const maxPeersPerRoom = Number(options.maxPeersPerRoom || process.env.MAX_PEERS_PER_ROOM) || 16;
+  const heartbeatMs = Number(options.heartbeatMs || process.env.HEARTBEAT_MS) || DEFAULT_HEARTBEAT_MS;
+  const iceRateMax = Number(options.iceRateMax || process.env.ICE_RATE_MAX) || 30;
+  const allowedOrigins = parseAllowedOrigins(
+    options.allowedOrigins !== undefined ? options.allowedOrigins : process.env.ALLOWED_ORIGINS
+  );
 
   // sessions: Map<sessionId, SessionRecord>
   // SessionRecord: { sessionId, token, expiresAt, createdAt, hostPeerId, peers: Map<peerId, PeerRecord>, expiryTimer }
   const sessions = new Map();
   const createRateByIp = new Map();
+  const iceHits = new Map(); // ip -> { count, start }
+  let iceCache = { servers: null, at: 0 };
+  let iceInflight = null;
+
+  const iceHitsTimer = setInterval(() => {
+    const now = Date.now();
+    for (const [ip, h] of iceHits) {
+      if (now - h.start > ICE_RATE_WINDOW_MS) iceHits.delete(ip);
+    }
+  }, ICE_RATE_WINDOW_MS);
+  if (typeof iceHitsTimer.unref === 'function') iceHitsTimer.unref();
+
+  async function getCachedTurnServers() {
+    const keyId = process.env.CF_TURN_KEY_ID || process.env.CF_TURN_TOKEN_ID || '';
+    const apiToken = process.env.CF_TURN_API_TOKEN || '';
+    if (!keyId || !apiToken) return null;
+    if (iceCache.servers && Date.now() - iceCache.at < ICE_CACHE_MS) {
+      return iceCache.servers;
+    }
+    if (!iceInflight) {
+      iceInflight = fetchCloudflareTurnServers()
+        .then((servers) => {
+          if (servers && servers.length) {
+            iceCache = { servers, at: Date.now() };
+          }
+          return servers || iceCache.servers;
+        })
+        .catch((err) => {
+          console.error('ICE:', err.message);
+          return iceCache.servers || null;
+        })
+        .finally(() => {
+          iceInflight = null;
+        });
+    }
+    return iceInflight;
+  }
+
+  function checkIceRate(req) {
+    const ip = req.get('cf-connecting-ip') || req.ip || 'unknown';
+    const now = Date.now();
+    let h = iceHits.get(ip);
+    if (!h || now - h.start > ICE_RATE_WINDOW_MS) {
+      h = { count: 0, start: now };
+      iceHits.set(ip, h);
+    }
+    h.count += 1;
+    return h.count <= iceRateMax;
+  }
 
   function checkCreateRate(ip) {
     const now = Date.now();
@@ -276,17 +355,28 @@ function createHotDropServer(options = {}) {
   }
 
   const app = express();
+  app.disable('x-powered-by');
+  app.set('trust proxy', 'loopback');
   app.use(express.json({ limit: '64kb' }));
   app.use(express.static(publicDir));
 
   function applyApiCors(req, res, next) {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    const reqOrigin = String(req.headers.origin || '').replace(/\/+$/, '');
+    if (allowedOrigins.length === 0) {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    } else if (reqOrigin && allowedOrigins.includes(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, HEAD, OPTIONS');
     res.setHeader(
       'Access-Control-Allow-Headers',
       'Authorization, Content-Type, X-HotDrop-Session, X-HotDrop-Token'
     );
     if (req.method === 'OPTIONS') {
+      if (allowedOrigins.length > 0 && reqOrigin && !allowedOrigins.includes(reqOrigin)) {
+        return res.status(403).end();
+      }
       return res.status(204).end();
     }
     return next();
@@ -296,12 +386,14 @@ function createHotDropServer(options = {}) {
   app.use('/api', applyApiCors);
 
   app.get('/status', (req, res) => {
+    res.set('Cache-Control', 'no-store');
     res.json({
       status: 'hotdrop online',
       protocolVersion: PROTOCOL_VERSION,
       mode,
       sessions: sessions.size,
       rooms: sessions.size,
+      peers: wss.clients.size,
       uptimeSec: Math.floor((Date.now() - startedAt) / 1000),
     });
   });
@@ -310,7 +402,21 @@ function createHotDropServer(options = {}) {
     res.json({ ip: getLocalIP() });
   });
 
+  async function resolveIceServers(authenticated) {
+    if (!authenticated) {
+      return parseStunServersFromEnv();
+    }
+    let iceServers = parseIceServersFromEnv();
+    const cfServers = await getCachedTurnServers();
+    if (cfServers && cfServers.length > 0) {
+      iceServers = [...iceServers, ...cfServers];
+    }
+    return filterPort53IceServers(iceServers);
+  }
+
   app.get('/api/ice-servers', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const ttlSec = Number(process.env.TURN_TTL_SECONDS || process.env.CF_TURN_TTL_SEC) || 2 * 60 * 60;
     const { sessionId, token } = extractAuthFromReq(req);
     const hasAuthInput = Boolean(sessionId || token);
     let authenticated = false;
@@ -323,33 +429,49 @@ function createHotDropServer(options = {}) {
       authenticated = true;
     }
 
-    if (!authenticated) {
-      return res.json({
+    if (!checkIceRate(req)) {
+      return res.status(429).json({
         iceServers: parseStunServersFromEnv(),
-        authenticated: false,
+        authenticated,
         relayAvailable: true,
-        ttlSec: Number(process.env.CF_TURN_TTL_SEC) || 3600,
+        ttlSec,
+        error: 'RATE_LIMITED',
       });
     }
 
-    let iceServers = parseIceServersFromEnv();
-    try {
-      const cfServers = await fetchCloudflareTurnServers();
-      if (cfServers && cfServers.length > 0) {
-        iceServers = [...iceServers, ...cfServers];
-      }
-    } catch (_) {
-      // Fallback gracefully to env STUN/TURN configuration
-    }
+    const iceServers = await resolveIceServers(authenticated);
     res.json({
       iceServers,
-      authenticated: true,
+      authenticated,
       relayAvailable: true,
-      ttlSec: Number(process.env.CF_TURN_TTL_SEC) || 3600,
+      ttlSec,
     });
   });
 
+  // Upstream compatibility route (/api/ice) with per-IP rate limiting + optional session auth
+  app.get('/api/ice', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const { sessionId, token } = extractAuthFromReq(req);
+    const hasAuthInput = Boolean(sessionId || token);
+    if (hasAuthInput) {
+      const check = validateSessionAuth(sessionId, token);
+      if (!check.ok) {
+        return res.status(check.status).json({ error: check.code, message: check.message });
+      }
+    }
+    if (!checkIceRate(req)) {
+      return res.status(429).json({ iceServers: parseStunServersFromEnv() });
+    }
+    let iceServers = parseIceServersFromEnv();
+    const cfServers = await getCachedTurnServers();
+    if (cfServers && cfServers.length > 0) {
+      iceServers = [...iceServers, ...cfServers];
+    }
+    res.json({ iceServers: filterPort53IceServers(iceServers) });
+  });
+
   app.get('/api/session', (req, res) => {
+    res.set('Cache-Control', 'no-store');
     const { sessionId, token } = extractAuthFromReq(req);
     const check = validateSessionAuth(sessionId, token);
     if (!check.ok) {
@@ -367,6 +489,7 @@ function createHotDropServer(options = {}) {
   });
 
   app.post('/api/session/refresh', (req, res) => {
+    res.set('Cache-Control', 'no-store');
     const { sessionId, token } = extractAuthFromReq(req);
     const check = validateSessionAuth(sessionId, token);
     if (!check.ok) {
@@ -397,9 +520,29 @@ function createHotDropServer(options = {}) {
   const wss = new WebSocketServer({
     server: httpServer,
     maxPayload: MAX_WS_PAYLOAD_BYTES,
+    verifyClient: ({ origin }) => {
+      if (!allowedOrigins.length) return true;
+      return allowedOrigins.includes((origin || '').replace(/\/+$/, ''));
+    },
   });
 
+  // Heartbeat: drop dead sockets and keep reverse proxies from idling connections out
+  const heartbeat = setInterval(() => {
+    for (const client of wss.clients) {
+      if (client.isAlive === false) {
+        client.terminate();
+        continue;
+      }
+      client.isAlive = false;
+      try { client.ping(); } catch (_) {}
+    }
+  }, heartbeatMs);
+  if (typeof heartbeat.unref === 'function') heartbeat.unref();
+  wss.on('close', () => clearInterval(heartbeat));
+
   wss.on('connection', (ws, req) => {
+    ws.isAlive = true;
+    ws.on('pong', () => { ws.isAlive = true; });
     ws.sessionId = null;
     ws.peerId = generatePeerId();
     ws.remoteIp = req.socket ? req.socket.remoteAddress : 'unknown';
@@ -511,6 +654,10 @@ function createHotDropServer(options = {}) {
         }
 
         const { session } = check;
+        if (session.peers.size >= maxPeersPerRoom) {
+          sendError(ws, 'ROOM_FULL', 'Room is full');
+          return;
+        }
         if (session.expiryTimer) {
           clearTimeout(session.expiryTimer);
           session.expiryTimer = null;
@@ -661,6 +808,8 @@ function createHotDropServer(options = {}) {
   });
 
   function close() {
+    clearInterval(heartbeat);
+    clearInterval(iceHitsTimer);
     for (const session of sessions.values()) {
       if (session.expiryTimer) clearTimeout(session.expiryTimer);
     }
@@ -683,8 +832,21 @@ function createHotDropServer(options = {}) {
 
 if (require.main === module) {
   const PORT = process.env.PORT || 5821;
-  const { httpServer } = createHotDropServer();
-  httpServer.listen(PORT, () => {
+  const HOST = process.env.HOST || '0.0.0.0';
+  const { httpServer, wss } = createHotDropServer();
+
+  function shutdown() {
+    console.log('Shutting down...');
+    for (const client of wss.clients) {
+      try { client.close(1001, 'server restarting'); } catch (_) {}
+    }
+    httpServer.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 5000).unref();
+  }
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+
+  httpServer.listen(PORT, HOST, () => {
     const ip = getLocalIP();
     const url = ip ? `http://${ip}:${PORT}` : `http://localhost:${PORT}`;
     const link = `\x1b]8;;${url}\x07${url}\x1b]8;;\x07`;
@@ -700,5 +862,7 @@ module.exports = {
   generateSessionId,
   generateToken,
   generatePeerId,
+  parseStunServersFromEnv,
   parseIceServersFromEnv,
+  filterPort53IceServers,
 };

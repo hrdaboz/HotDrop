@@ -1,14 +1,14 @@
 {
   "name": "hotdrop",
   "version": "1.0.0",
-  "description": "P2P file sharing via WebRTC — signaling server + PWA frontend",
+  "description": "P2P file sharing via WebRTC \u2014 signaling server + PWA frontend",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
     "test": "node --test server.test.js"
   },
   "engines": {
-    "node": ">=16"
+    "node": ">=18"
   },
   "dependencies": {
     "express": "^5.2.1",
